@@ -125,7 +125,7 @@
     bitmapAhead: isLowMem ? 22 : 36,
     reelBitmapBehind: isLowMem ? 4 : 6,
     reelBitmapAhead: isLowMem ? 14 : 24,
-    keyframeStride: isLowMem ? 0 : 8,
+    keyframeStride: isLowMem ? 0 : 18,
   };
 
   function pickOptimalSet({ portraitAllowed = true, targetWidthPx = 1920 } = {}) {
@@ -191,9 +191,7 @@
   let hybridOwnerFrame = -1;
   window.addEventListener("pointerdown", (e) => {
     if (e.pointerType === "mouse" && e.button === 0) {
-      const onWinEdge = e.clientX >= vw - 22;
-      const onRootTarget = e.target === document.documentElement || e.target === document.body || e.target === scrollContainer;
-      if (onWinEdge || onRootTarget) {
+      if (e.clientX >= vw - 22) {
         isScrollbarDragging = true;
         navigatingUntil = 0;
       }
@@ -210,10 +208,10 @@
   window.addEventListener("blur", endScrollbarDrag, { passive: true });
   window.addEventListener("wheel", (e) => {
     navigatingUntil = 0;
-    if (e.deltaY < -0.5) {
+    if (e.deltaY < -2) {
       lastUpInputAt = performance.now();
       lastDownInputAt = 0;
-    } else if (e.deltaY > 0.5) {
+    } else if (e.deltaY > 1) {
       lastUpInputAt = 0;
       lastDownInputAt = performance.now();
     }
@@ -254,6 +252,7 @@
   };
 
   function scrollToTarget(target, opts = {}) {
+    if (typeof wakeLoop === "function") wakeLoop();
     const el = typeof target === "string" ? $(target) : target;
     const y = typeof target === "number" ? target : (el ? el.getBoundingClientRect().top + scrollY() : 0);
     if (opts.isNavigation) {
@@ -513,51 +512,46 @@
     if (lenis && !isVerticalScroller()) {
       const targetY = lenis.targetScroll !== undefined ? lenis.targetScroll : y;
       const userDiff = targetY - y;
-      const recentUp = (now - lastUpInputAt) < 420;
-      const recentDown = (now - lastDownInputAt) < 550;
 
-      if (isUserTouching || isScrollbarDragging || (now - lastTouchEndAt) < 140 || (now - lastNativeScrollAt) < 140 || lenis.isScrolling === "native") {
-        if (recentDown && !recentUp) state.autoPlaySuspended = false;
+      if (isUserTouching || isScrollbarDragging || lenis.isScrolling === "native") {
+        if (userDiff > 1.5) state.autoPlaySuspended = false;
         state.subpixelAcc = 0;
-        state.autoRamp = 0;
         return undefined;
       }
 
-      if (userDiff < -6.0 || recentUp) {
-        if (userDiff < -6.0) state.autoPlaySuspended = true;
+      if (userDiff < -4.0) {
+        state.autoPlaySuspended = true;
         state.subpixelAcc = 0;
-        state.autoRamp = 0;
         return undefined;
-      }
-      if (state.autoPlaySuspended && (userDiff > 3.0 || (recentDown && userDiff >= -1.5))) {
+      } else if (userDiff > 1.5) {
         state.autoPlaySuspended = false;
       }
 
-      // Si el usuario scrollea rápido hacia adelante, dejamos correr Lenis nativo pero mantenemos autoRamp=1 para retomar sin frenado
-      if (userDiff > 10.0) {
-        state.subpixelAcc = 0;
-        state.autoRamp = 1;
-        return undefined;
-      }
-
-      if (!state.autoPlaySuspended && userDiff >= -1.5) {
-        state.autoRamp = Math.min(1, (state.autoRamp || 0) + dtSec / 0.22);
-        const ramp = smooth(state.autoRamp);
+      if (!state.autoPlaySuspended) {
         const userForwardLead = Math.max(0, userDiff);
-        const userDy = userForwardLead * (1 - Math.exp(-8 * dtSec));
-        const remainingLead = Math.max(0, userForwardLead - userDy);
+        const userDy = userForwardLead * (1 - Math.exp(-12 * dtSec));
+        const totalDy = autoDy + userDy;
         const baseIntY = Math.round(y);
-        state.subpixelAcc = (state.subpixelAcc || 0) + autoDy * ramp + userDy;
+        state.subpixelAcc = (state.subpixelAcc || 0) + totalDy;
+        const intStep = Math.floor(state.subpixelAcc);
+        state.subpixelAcc -= intStep;
+        const nextIntY = Math.min(Math.round(endY), baseIntY + intStep);
+        const remainingLead = Math.max(0, userForwardLead - userDy);
 
-        if (state.subpixelAcc >= 1) {
-          const intStep = Math.floor(state.subpixelAcc);
-          state.subpixelAcc -= intStep;
-          const nextIntY = Math.min(Math.round(endY), baseIntY + intStep);
+        if (intStep >= 1 || lenis.isScrolling === "smooth") {
+          if (lenis.targetScroll === nextIntY) lenis.targetScroll = lenis.animatedScroll;
           lenis.scrollTo(nextIntY, { immediate: true });
-          if (remainingLead > 0.5) lenis.targetScroll = nextIntY + remainingLead;
-          return Math.min(endY, nextIntY + state.subpixelAcc);
         }
-        return Math.min(endY, baseIntY + state.subpixelAcc);
+
+        if (nextIntY >= Math.round(endY) && remainingLead > 0.5) {
+          state.subpixelAcc = 0;
+          lenis.scrollTo(nextIntY + remainingLead, { programmatic: false });
+          return endY;
+        }
+        if (remainingLead > 0.5) {
+          lenis.targetScroll = nextIntY + remainingLead;
+        }
+        return Math.min(endY, nextIntY + state.subpixelAcc);
       }
       return undefined;
     } else {
@@ -568,39 +562,24 @@
       const scrollDelta = currentY - state.lastTrackedY;
       state.lastTrackedY = currentY;
 
-      if (scrollDelta < -0.5) {
-        state.upScrollAcc = (state.upScrollAcc || 0) + scrollDelta;
-        if (state.upScrollAcc <= -5.0) {
-          state.autoPlaySuspended = true;
-        }
+      if (scrollDelta < -1.5) {
+        state.autoPlaySuspended = true;
         state.subpixelAcc = 0;
-        state.autoRamp = 0;
         return undefined;
-      } else if (scrollDelta > 1.5 && (now - lastUpInputAt) > 250) {
-        state.upScrollAcc = 0;
+      } else if (scrollDelta > 1.5) {
         state.autoPlaySuspended = false;
       }
 
-      if (isUserTouching || isScrollbarDragging || (now - lastTouchEndAt) < 140 || (now - lastNativeScrollAt) < 140) {
-        if ((now - lastDownInputAt) < 550 && (now - lastUpInputAt) > 250) {
-          state.autoPlaySuspended = false;
+      if (!state.autoPlaySuspended && currentY < endY - 0.5) {
+        if (isUserTouching || isScrollbarDragging) {
+          state.subpixelAcc = 0;
+          return undefined;
         }
-        state.subpixelAcc = 0;
-        state.autoRamp = 0;
-        return undefined;
-      }
-
-      // Durante inercia rápida hacia abajo, no competir con scrollTop y mantener autoRamp=1 para retomar sin frenado
-      if (scrollDelta > Math.max(1.8, autoDy * 2.5 + 0.8)) {
-        state.subpixelAcc = 0;
-        state.autoRamp = 1;
-        return undefined;
-      }
-
-      if (!state.autoPlaySuspended && (now - lastUpInputAt) > 300 && currentY < endY - 0.5) {
-        state.autoRamp = Math.min(1, (state.autoRamp || 0) + dtSec / 0.24);
-        const ramp = smooth(state.autoRamp);
-        state.subpixelAcc = (state.subpixelAcc || 0) + autoDy * ramp;
+        if (scrollDelta > Math.max(2.5, autoDy * 1.8)) {
+          state.subpixelAcc = 0;
+          return undefined;
+        }
+        state.subpixelAcc = (state.subpixelAcc || 0) + autoDy;
         if (state.subpixelAcc >= 1) {
           const intStep = Math.floor(state.subpixelAcc);
           state.subpixelAcc -= intStep;
@@ -670,6 +649,7 @@
       this.blobBytes = 0;
       this.lastAnchor = 0;
       this.lastUseAt = performance.now();
+      this.decodeGen = 0;
       this.listeners = new Set();
       this.bundleExpectedBytes = (BUNDLE_SIZES[src] && BUNDLE_SIZES[src][set]) || (this.count * 65536);
       this.bundleBytesTotal = this.bundleExpectedBytes;
@@ -787,8 +767,10 @@
       this.bitmaps[idx] = null;
     }
 
-    releaseBitmaps() {
+    releaseBitmaps(keepHead = false) {
+      this.decodeGen++;
       for (let i = 0; i < this.count; i++) {
+        if (keepHead && i === 0) continue;
         if (this.bitmaps[i]) this.releaseBitmapAt(i);
       }
       this.decoding.clear();
@@ -1102,16 +1084,25 @@
         if (!bank.blobs[idx] || bank.bitmaps[idx] || bank.decoding.has(idx)) continue;
         bank.decoding.add(idx);
         activeDecodes++;
+        const gen = bank.decodeGen;
         decodeBlobToDrawable(bank.blobs[idx])
           .then((drawable) => {
             bank.decoding.delete(idx);
             activeDecodes--;
+            if (gen !== bank.decodeGen) {
+              if (drawable && typeof drawable.close === "function") {
+                try { drawable.close(); } catch (_) {}
+              }
+              pumpDecodes();
+              return;
+            }
             if (bank.bitmaps[idx] && typeof bank.bitmaps[idx].close === "function") {
               try { bank.bitmaps[idx].close(); } catch (_) {}
             }
             bank.bitmaps[idx] = drawable;
             bank.notify(idx, true);
             if (typeof window.__onBankDecode === "function") window.__onBankDecode(bank);
+            if (typeof window.__wakeMainLoop === "function") window.__wakeMainLoop();
             pumpDecodes();
           })
           .catch(() => {
@@ -1181,13 +1172,20 @@
       const now = performance.now();
       if (now - lastSweep > 450) {
         lastSweep = now;
+        const distMap = new Map();
+        const curY = scrollY();
+        for (let i = 0; i < sources.length; i++) {
+          sources[i].collectBankDistances(curY, vh, distMap);
+        }
         frameBanks.forEach((bank) => {
           if (!activeBankMap.has(bank.key)) {
-            // Mantiene bitmaps tibios 3.8s en equipos normales para re-scrollear rápido sin parones
-            if (!NET_PROFILE.isLowMem && (now - (bank.lastUseAt || 0)) < 3800) return;
-            const keepStride = NET_PROFILE.keyframeStride;
+            const dist = distMap.get(bank.key) ?? 999999;
+            // Mantiene bitmaps tibios 4.2s en equipos normales para re-scrollear rápido sin parones
+            if (!NET_PROFILE.isLowMem && dist <= vh * 2.5 && (now - (bank.lastUseAt || 0)) < 4200) return;
+            const keepStride = (!NET_PROFILE.isLowMem && dist <= vh * 2.5) ? NET_PROFILE.keyframeStride : 0;
             for (let i = 0; i < bank.count; i++) {
-              if (keepStride && (i === 0 || i === bank.count - 1 || i % keepStride === 0)) continue;
+              if (i === 0) continue;
+              if (keepStride && (i === bank.count - 1 || i % keepStride === 0)) continue;
               if (bank.bitmaps[i]) bank.releaseBitmapAt(i);
             }
             bank.decoding.clear();
@@ -1199,11 +1197,6 @@
         });
 
         if (totalBlobBytes > NET_PROFILE.blobBudgetBytes) {
-          const distMap = new Map();
-          const y = scrollY();
-          for (let i = 0; i < sources.length; i++) {
-            sources[i].collectBankDistances(y, vh, distMap);
-          }
           const candidates = Array.from(frameBanks.values())
             .filter((b) => !activeBankMap.has(b.key) && b.blobBytes > 0 && (distMap.get(b.key) || 999999) > vh * 2.4)
             .sort((a, b) => (distMap.get(b.key) || 999999) - (distMap.get(a.key) || 999999));
@@ -1496,6 +1489,7 @@
 
     togglePlayPause() {
       if (!this.isHybrid) return;
+      if (typeof wakeLoop === "function") wakeLoop();
       if (this.progress >= 0.99) {
         this.seekToProgress(0.03);
         this.autoPlayPaused = false;
@@ -1641,7 +1635,10 @@
             this.cinemaFrameWrap.style.setProperty("--seq-max-ty", `${-this.cinemaMaxShift}px`);
             this.cinemaFrameWrap.style.animationRange = rangeStr;
           }
-          if (this.cinemaPrelude) this.cinemaPrelude.style.animationRange = rangeStr;
+          if (this.cinemaPrelude) {
+            this.cinemaPrelude.style.setProperty("--seq-max-ty", `${-this.cinemaMaxShift}px`);
+            this.cinemaPrelude.style.animationRange = rangeStr;
+          }
         }
 
         const cw = Math.round(this.cwBox * dpr);
@@ -1856,7 +1853,7 @@
 
     setText(el, o, ty) {
       const op = o.toFixed(3);
-      const tr = ty ? `translate3d(0, ${ty.toFixed(2)}vh, 0)` : "none";
+      const tr = `translate3d(0, ${(ty || 0).toFixed(2)}vh, 0)`;
       const vis = o <= 0.001 ? "hidden" : "visible";
       if (el._lastOp !== op) { el._lastOp = op; el.style.opacity = op; }
       if (el._lastTr !== tr) { el._lastTr = tr; el.style.transform = tr; }
@@ -2103,8 +2100,7 @@
             setCssVar(cs, ev, "--cinema-scale", "1.035");
             setCssVar(cs, ev, "--cinema-beam-op", "0.35");
             setCssVar(cs, ev, "--cinema-beam-s", "0.35");
-            setCssVar(cs, ev, "--cinema-prelude-op", "0");
-            setCssVar(cs, ev, "--cinema-prelude-y", `${preShift.toFixed(1)}px`);
+            setOpacityCached(this.cinemaPrelude, "0");
             setCssVar(cs, ev, "--cinema-hud-op", "0");
             setCssVar(cs, ev, "--cinema-marks-op", "0");
             setCssVar(cs, ev, "--cinema-ambient", "0");
@@ -2186,7 +2182,7 @@
             setCssVar(cs, ev, "--cinema-clip", "none");
             setCssVar(cs, ev, "--cinema-scale", "0.982");
             setCssVar(cs, ev, "--cinema-beam-op", "0");
-            setCssVar(cs, ev, "--cinema-prelude-op", "0");
+            setOpacityCached(this.cinemaPrelude, "0");
             setCssVar(cs, ev, "--cinema-hud-op", "0");
             setCssVar(cs, ev, "--cinema-marks-op", "0");
             setCssVar(cs, ev, "--cinema-ambient", "0");
@@ -2222,7 +2218,8 @@
           }
           if (this.scrubFill && this.lastPctVal !== 100) {
             this.lastPctVal = 100;
-            this.scrubFill.style.width = "100%";
+            this.scrubFill.style.transform = "translate3d(0%, 0, 0)";
+            if (this.scrub) this.scrub.setAttribute("aria-valuenow", "100");
           }
         }
         return;
@@ -2242,7 +2239,7 @@
         const startDecode = Math.min(12, startNeed);
         const bank = this.ensureBank();
         this.isBufferReady = this.isBufferReady
-          ? bank.hasReadyBuffer(curIdx, 6, 3)
+          ? bank.hasContiguousBlobs(curIdx, 6)
           : bank.hasReadyBuffer(curIdx, startNeed, startDecode);
         const isWaitingBuf = !this.isBufferReady
           && !bank.hasContiguousBlobs(curIdx, startNeed)
@@ -2303,16 +2300,20 @@
       this.progress = prog;
 
       const targetF = prog * (n - 1);
+      this.targetF = targetF;
       const k = reduce ? 1 : (this.isHybrid ? (1 - Math.exp(-26 * dt)) : (1 - Math.exp(-14 * dt)));
       this.cur += (targetF - this.cur) * k;
       if (Math.abs(targetF - this.cur) < 0.002) this.cur = targetF;
 
       const curChanged = Math.abs(this.cur - this.lastCur) > 0.002 || this.dirty;
       if (curChanged) {
-        this.draw(this.cur);
+        const targetIdx = Math.round(this.cur);
+        if (targetIdx !== this.lastDrawnIdx || !this.lastDrawnExact || this.dirty) {
+          this.draw(this.cur);
+        }
         this.lastCur = this.cur;
 
-        const f = Math.round(this.cur);
+        const f = targetIdx;
         if (f !== this.lastFrame) {
           this.lastFrame = f;
           if (this.tcEl) {
@@ -2329,8 +2330,12 @@
         const pctVal = Math.round(prog * 1000) / 10;
         if (pctVal !== this.lastPctVal) {
           this.lastPctVal = pctVal;
-          if (this.scrubFill) this.scrubFill.style.width = `${pctVal}%`;
-          if (this.scrub) this.scrub.setAttribute("aria-valuenow", String(Math.round(pctVal)));
+          if (this.scrubFill) this.scrubFill.style.transform = `translate3d(${(pctVal - 100).toFixed(2)}%, 0, 0)`;
+          const ariaPct = Math.round(pctVal);
+          if (this.scrub && ariaPct !== this.lastAriaPct) {
+            this.lastAriaPct = ariaPct;
+            this.scrub.setAttribute("aria-valuenow", String(ariaPct));
+          }
         }
       }
 
@@ -2482,14 +2487,10 @@
         const preludeIn = reduce ? 0 : smooth(range(viewportEntry, 0.04, 0.38));
         const preludeOut = reduce ? 1 : smooth(range(cinemaOpenProg, 0.42, 0.84));
         const preludeOp = preludeIn * (1 - preludeOut);
-        setCssVar(cs, ev, "--cinema-prelude-op", preludeOp.toFixed(3));
-        setCssVar(cs, ev, "--cinema-prelude-y", `${(entryTy - preludeOut * 16).toFixed(1)}px`);
         if (this.cinemaPrelude) {
           const pVis = preludeOp <= 0.005 ? "hidden" : "visible";
-          if (this.cinemaPrelude._vis !== pVis) {
-            this.cinemaPrelude._vis = pVis;
-            this.cinemaPrelude.style.visibility = pVis;
-          }
+          setVisCached(this.cinemaPrelude, pVis);
+          setOpacityCached(this.cinemaPrelude, preludeOp.toFixed(3));
         }
 
         const wakeT = reduce ? 1 : smooth(range(cinemaOpenProg, 0.08, 0.55));
@@ -2551,6 +2552,11 @@
       setCssVar(st, sv, "--frame-opacity", "1");
 
       if (this.hero) {
+        const heroScrolled = p > 0.001;
+        if (heroScrolled !== this.lastHeroScrolled) {
+          this.lastHeroScrolled = heroScrolled;
+          this.el.classList.toggle("is-scrolled", heroScrolled);
+        }
         const stHero = smooth(range(p, 0.0, 0.22));
         this.setText(this.hero, 1 - stHero, -stHero * 3);
         const heroGone = stHero >= 0.99;
@@ -2560,16 +2566,26 @@
         }
         if (!heroGone) {
           if (this.heroL1) {
-            this.heroL1.style.setProperty("--hero-l1-x", `${(-stHero * 22).toFixed(1)}px`);
-            this.heroL1.style.setProperty("--hero-l1-y", `${(-stHero * 14).toFixed(1)}px`);
+            const x1 = `${(-stHero * 22).toFixed(2)}px`;
+            const y1 = `${(-stHero * 14).toFixed(2)}px`;
+            if (this.heroL1._lx !== x1) { this.heroL1._lx = x1; this.heroL1.style.setProperty("--hero-l1-x", x1); }
+            if (this.heroL1._ly !== y1) { this.heroL1._ly = y1; this.heroL1.style.setProperty("--hero-l1-y", y1); }
           }
           if (this.heroL2) {
-            this.heroL2.style.setProperty("--hero-l2-x", `${(stHero * 28).toFixed(1)}px`);
-            this.heroL2.style.setProperty("--hero-l2-y", `${(stHero * 10).toFixed(1)}px`);
+            const x2 = `${(stHero * 28).toFixed(2)}px`;
+            const y2 = `${(stHero * 10).toFixed(2)}px`;
+            if (this.heroL2._lx !== x2) { this.heroL2._lx = x2; this.heroL2.style.setProperty("--hero-l2-x", x2); }
+            if (this.heroL2._ly !== y2) { this.heroL2._ly = y2; this.heroL2.style.setProperty("--hero-l2-y", y2); }
           }
           if (this.heroFoot) {
-            this.heroFoot.style.setProperty("--hero-foot-y", `${(stHero * 24).toFixed(1)}px`);
-            this.heroFoot.style.opacity = Math.max(0, 1 - smooth(range(p, 0.0, 0.12))).toFixed(3);
+            const fy = `${(stHero * 24).toFixed(2)}px`;
+            if (this.heroFoot._fy !== fy) { this.heroFoot._fy = fy; this.heroFoot.style.setProperty("--hero-foot-y", fy); }
+            if (heroScrolled) {
+              setOpacityCached(this.heroFoot, Math.max(0, 1 - smooth(range(p, 0.0, 0.12))).toFixed(3));
+            } else if (this.heroFoot._op !== undefined) {
+              this.heroFoot._op = undefined;
+              this.heroFoot.style.opacity = "";
+            }
           }
         }
       }
@@ -2656,9 +2672,23 @@
       this.traceConsole = $(".trace__console", this.traceOverlay);
 
       this.repEl = $("#repertorio");
+      this.repGrid = $(".repertorio__grid", this.repEl);
+      this.repFoot = $("[data-rep-foot]", this.repEl);
       this.leadCard = $("[data-rep-lead]", this.repEl);
       this.leadScreen = $(".rep-card__screen", this.leadCard);
       this.leadPosterImg = $(".rep-card__poster", this.leadScreen);
+      this.repCards = $$("[data-rep-card]", this.repEl);
+      this.repCardMeta = this.repCards.map((card, i) => ({
+        el: card,
+        idx: i + 1,
+        relTop: 0,
+        height: 300,
+        settled: false,
+        vars: {},
+      }));
+      this.repFootRelTop = 600;
+      this._repVars = {};
+      this.repVarsMode = "";
 
       this.portalEl = $("[data-tr-portal]");
       this.portalAura = $("[data-tr-portal-aura]", this.portalEl);
@@ -2794,9 +2824,70 @@
       this.tracePathLen = this.initSvgPathLen(this.tracePathCore, this.tracePathGlow, 1034);
       this.tracePathLenV = this.initSvgPathLen(this.tracePathCoreV, this.tracePathGlowV, 690);
 
+      this.tracePrePathLut = this.buildSvgPathLut(this.tracePrePathCore, this.tracePrePathLen, 128);
+      this.tracePathLut = this.buildSvgPathLut(this.tracePathCore, this.tracePathLen, 384);
+      this.tracePrePathLutV = this.buildSvgPathLut(this.tracePrePathCoreV, this.tracePrePathLenV, 96);
+      this.tracePathLutV = this.buildSvgPathLut(this.tracePathCoreV, this.tracePathLenV, 320);
+
       this.bindControls();
+      this.bindGridHover();
       this.measure();
       AssetScheduler.registerSource(this);
+    }
+
+    bindGridHover() {
+      if (!finePointer || reduce || !this.repGrid) return;
+      this.repGrid.addEventListener("pointermove", (e) => {
+        const card = e.target.closest(".rep-card");
+        if (!card) return;
+        const rect = card.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const mxPct = clamp(((e.clientX - rect.left) / rect.width) * 100, 0, 100);
+        const myPct = clamp(((e.clientY - rect.top) / rect.height) * 100, 0, 100);
+        card.style.setProperty("--card-mx", `${mxPct.toFixed(1)}%`);
+        card.style.setProperty("--card-my", `${myPct.toFixed(1)}%`);
+      }, { passive: true });
+    }
+
+    buildSvgPathLut(pathEl, totalLen, samples = 256) {
+      if (!pathEl || typeof pathEl.getPointAtLength !== "function" || totalLen <= 0) return null;
+      try {
+        const data = new Float32Array(samples * 3);
+        let prevDeg = null;
+        for (let i = 0; i < samples; i++) {
+          const s = (i / (samples - 1)) * totalLen;
+          const pt = pathEl.getPointAtLength(s);
+          const p1 = pathEl.getPointAtLength(Math.max(0, s - 4));
+          const p2 = pathEl.getPointAtLength(Math.min(totalLen, s + 4));
+          let deg = Math.atan2(p2.y - p1.y, p2.x - p1.x) * (180 / Math.PI);
+          if (prevDeg !== null) {
+            while (deg - prevDeg > 180) deg -= 360;
+            while (deg - prevDeg < -180) deg += 360;
+          }
+          prevDeg = deg;
+          const base = i * 3;
+          data[base] = pt.x;
+          data[base + 1] = pt.y;
+          data[base + 2] = deg;
+        }
+        return { data, samples, totalLen };
+      } catch (_) {
+        return null;
+      }
+    }
+
+    sampleSvgPathLut(lut, s) {
+      const f = clamp(s / Math.max(0.001, lut.totalLen), 0, 1) * (lut.samples - 1);
+      const i0 = Math.min(lut.samples - 2, Math.floor(f));
+      const t = f - i0;
+      const b0 = i0 * 3;
+      const b1 = b0 + 3;
+      const d = lut.data;
+      return {
+        x: d[b0] + (d[b1] - d[b0]) * t,
+        y: d[b0 + 1] + (d[b1 + 1] - d[b0 + 1]) * t,
+        deg: d[b0 + 2] + (d[b1 + 2] - d[b0 + 2]) * t,
+      };
     }
 
     initSvgPathLen(coreEl, glowEl, fallbackLen, doubleGap = false) {
@@ -2878,6 +2969,8 @@
       this.top = this.el.offsetTop;
       this.traceLen = Math.max(1, this.el.offsetHeight - vh);
       this.repTop = this.repEl ? this.repEl.offsetTop : (this.top + this.el.offsetHeight);
+      this.repHeight = this.repEl ? this.repEl.offsetHeight : vh;
+      this.repEnd = this.repTop + this.repHeight;
       this.len = Math.max(1, this.repTop - this.top);
       this.traceSplitP = this.traceLen / this.len;
 
@@ -2887,15 +2980,17 @@
       this.overlapEndP = clamp(overlapPx / this.len, 0, 0.30);
       const tracePostSpan = Math.max(0.05, this.traceSplitP - this.overlapEndP);
 
-      this.planEndP = this.overlapEndP + tracePostSpan * 0.66;
+      this.planEndP = this.overlapEndP + tracePostSpan * 0.61;
       this.preEndP = this.overlapEndP + tracePostSpan * 0.055;
       this.bridgeStartP = this.overlapEndP + tracePostSpan * 0.59;
       this.traceMediaEndP = this.overlapEndP + tracePostSpan * 0.78;
-      this.portalStartP = this.bridgeStartP + 0.14 * (this.traceSplitP - this.bridgeStartP);
-      this.shrinkStartP = this.bridgeStartP + 0.28 * (this.traceSplitP - this.bridgeStartP);
-      this.shrinkEndP = Math.max(this.shrinkStartP + 0.08, this.traceSplitP + 0.44 * (1 - this.traceSplitP));
-      this.dockStartP = this.shrinkEndP;
-      this.dockEndP = 1 - 0.008 * (1 - this.traceSplitP);
+      this.portalStartP = this.bridgeStartP + 0.08 * (this.traceSplitP - this.bridgeStartP);
+      this.flightStartP = this.bridgeStartP + 0.28 * (this.traceSplitP - this.bridgeStartP);
+      this.flightEndP = 1 - 0.008 * (1 - this.traceSplitP);
+      this.shrinkStartP = this.flightStartP;
+      this.shrinkEndP = Math.max(this.flightStartP + 0.08, this.traceSplitP + 0.44 * (1 - this.traceSplitP));
+      this.dockStartP = this.traceSplitP;
+      this.dockEndP = this.flightEndP;
 
       // Cuadro centrado siempre en formato horizontal 16:9 (misma proporción exacta que la 1ª tarjeta)
       this.centerW = isPortraitLayout
@@ -2910,6 +3005,21 @@
           this.leadH = leadRect.height;
           this.leadCenterX = leadRect.left + leadRect.width * 0.5;
           this.leadRelCenterY = (leadRect.top - repRect.top) + leadRect.height * 0.5;
+        }
+        const offsetWithinRep = (node) => {
+          let top = 0, cur = node;
+          while (cur && cur !== this.repEl) {
+            top += cur.offsetTop || 0;
+            cur = cur.offsetParent;
+          }
+          return top;
+        };
+        this.repCardMeta.forEach((m) => {
+          m.relTop = offsetWithinRep(m.el);
+          m.height = m.el.offsetHeight || 300;
+        });
+        if (this.repFoot) {
+          this.repFootRelTop = offsetWithinRep(this.repFoot);
         }
       }
       const leadRatio = (this.leadW > 20 && this.leadH > 20) ? (this.leadH / this.leadW) : (9 / 16);
@@ -2973,10 +3083,13 @@
     loadTrace(set = this.pickTraceSet()) {
       this.ensureTraceBank(set);
       this.ensurePortalBank();
-      if (!this.leadPosterDecoded && this.leadPosterImg) {
+      if (!this.leadPosterDecoded) {
         this.leadPosterDecoded = true;
-        if (typeof this.leadPosterImg.decode === "function") {
-          this.leadPosterImg.decode().catch(() => {});
+        const posters = this.repEl ? $$(".rep-card__poster", this.repEl) : (this.leadPosterImg ? [this.leadPosterImg] : []);
+        for (let i = 0; i < posters.length; i++) {
+          const img = posters[i];
+          if (img.loading === "lazy") img.loading = "eager";
+          if (typeof img.decode === "function") img.decode().catch(() => {});
         }
       }
     }
@@ -3027,8 +3140,9 @@
       if (!iw || !ih) return;
 
       const c = this.portalCanvas;
-      const wantW = Math.min(1440, iw);
+      const wantW = Math.min((this.isPortraitLayout || NET_PROFILE.isLowMem) ? 960 : 1280, iw);
       const wantH = Math.round((wantW * ih) / iw);
+      this.portalCanvasRatio = wantW / Math.max(1, wantH);
       if (c.width !== wantW || c.height !== wantH) {
         c.width = wantW;
         c.height = wantH;
@@ -3059,15 +3173,16 @@
     }
 
     getLoadJobs(y, viewH) {
-      const secEnd = this.repTop + viewH;
+      const secEnd = this.repEnd || (this.repTop + viewH);
       const inView = y + viewH >= this.top - viewH * 0.25 && y <= secEnd + viewH * 0.25;
       const dist = inView ? 0 : (y + viewH < this.top ? this.top - (y + viewH) : y - secEnd);
       if (!inView && dist > viewH * 2.4 && NET_PROFILE.isSaveData) return [];
 
       const rawP = (y - this.top) / this.len;
+      const bridgeT = clamp((rawP - this.bridgeStartP) / Math.max(0.001, this.traceSplitP - this.bridgeStartP), 0, 1);
       const jobs = [];
-      const needTrace = rawP < this.traceSplitP + 0.05;
-      const needPortal = rawP <= 1.05;
+      const needTrace = bridgeT < 0.56;
+      const needPortal = y <= secEnd + viewH * 0.35;
 
       if (needTrace) {
         const traceBank = this.traceBank || this.ensureTraceBank();
@@ -3101,8 +3216,8 @@
         const portalBank = this.portalBank || this.ensurePortalBank();
         const anchor = clamp(Math.round(this.portalFrameCur), 0, this.portalCount - 1);
         const prio = inView
-          ? (rawP >= this.bridgeStartP - 0.08 ? 0 : 0.45)
-          : (dist <= viewH * 1.6 ? 1.25 : 2.8 + Math.min(1.5, dist / Math.max(1, viewH * 6)));
+          ? (rawP >= this.planEndP * 0.65 ? 0 : 0.35)
+          : (dist <= viewH * 1.6 ? 1.15 : 2.6 + Math.min(1.5, dist / Math.max(1, viewH * 6)));
         jobs.push({
           bank: portalBank,
           priority: prio,
@@ -3118,7 +3233,7 @@
     }
 
     collectBankDistances(y, viewH, distMap) {
-      const secEnd = this.repTop + viewH;
+      const secEnd = this.repEnd || (this.repTop + viewH);
       const baseDist = (y + viewH >= this.top && y <= secEnd)
         ? 0
         : (y + viewH < this.top ? this.top - (y + viewH) : y - secEnd);
@@ -3217,20 +3332,28 @@
         }
 
         const usePre = utp < preRatio && this.tracePrePathCore;
+        const activeLut = usePre ? this.tracePrePathLut : this.tracePathLut;
         const activePath = usePre ? this.tracePrePathCore : this.tracePathCore;
         const activeLen = usePre ? preTotalLen : totalLen;
         const activeCur = usePre ? preCurLen : curLen;
-        if (activePath && this.traceDrone) {
+        if ((activeLut || activePath) && this.traceDrone) {
           try {
-            const pt = activePath.getPointAtLength(activeCur);
-            const p1 = activePath.getPointAtLength(Math.max(0, activeCur - 6));
-            const p2 = activePath.getPointAtLength(Math.min(activeLen, activeCur + 6));
-            const tangentDeg = Math.atan2(p2.y - p1.y, p2.x - p1.x) * (180 / Math.PI);
+            let px, py, tangentDeg;
+            if (activeLut) {
+              const s = this.sampleSvgPathLut(activeLut, activeCur);
+              px = s.x; py = s.y; tangentDeg = s.deg;
+            } else {
+              const pt = activePath.getPointAtLength(activeCur);
+              const p1 = activePath.getPointAtLength(Math.max(0, activeCur - 6));
+              const p2 = activePath.getPointAtLength(Math.min(activeLen, activeCur + 6));
+              px = pt.x; py = pt.y;
+              tangentDeg = Math.atan2(p2.y - p1.y, p2.x - p1.x) * (180 / Math.PI);
+            }
             const patioLook = usePre ? 0 : Math.sin(range(tp, 0.22, 0.44) * Math.PI) * -24;
             const naveLook = usePre ? 0 : Math.sin(range(tp, 0.46, 0.76) * Math.PI) * 16;
             const coneDeg = tangentDeg + patioLook + naveLook;
             yawReading = Math.round((90 + coneDeg + 360) % 360);
-            const trStr = `translate(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)}) scale(${droneScale.toFixed(3)})`;
+            const trStr = `translate(${px.toFixed(1)}, ${py.toFixed(1)}) scale(${droneScale.toFixed(3)})`;
             if (this.traceDrone._tr !== trStr) { this.traceDrone._tr = trStr; this.traceDrone.setAttribute("transform", trStr); }
             if (this.traceDroneRot) {
               const rotStr = `rotate(${coneDeg.toFixed(1)})`;
@@ -3262,20 +3385,28 @@
         }
 
         const usePreV = utp < preRatio && this.tracePrePathCoreV;
+        const activeLutV = usePreV ? this.tracePrePathLutV : this.tracePathLutV;
         const activePathV = usePreV ? this.tracePrePathCoreV : this.tracePathCoreV;
         const activeLenV = usePreV ? preTotalLenV : totalLenV;
         const activeCurV = usePreV ? preCurLenV : curLenV;
-        if (activePathV && this.traceDroneV) {
+        if ((activeLutV || activePathV) && this.traceDroneV) {
           try {
-            const ptV = activePathV.getPointAtLength(activeCurV);
-            const p1V = activePathV.getPointAtLength(Math.max(0, activeCurV - 6));
-            const p2V = activePathV.getPointAtLength(Math.min(activeLenV, activeCurV + 6));
-            const tangentDegV = Math.atan2(p2V.y - p1V.y, p2V.x - p1V.x) * (180 / Math.PI);
+            let pxV, pyV, tangentDegV;
+            if (activeLutV) {
+              const sV = this.sampleSvgPathLut(activeLutV, activeCurV);
+              pxV = sV.x; pyV = sV.y; tangentDegV = sV.deg;
+            } else {
+              const ptV = activePathV.getPointAtLength(activeCurV);
+              const p1V = activePathV.getPointAtLength(Math.max(0, activeCurV - 6));
+              const p2V = activePathV.getPointAtLength(Math.min(activeLenV, activeCurV + 6));
+              pxV = ptV.x; pyV = ptV.y;
+              tangentDegV = Math.atan2(p2V.y - p1V.y, p2V.x - p1V.x) * (180 / Math.PI);
+            }
             const patioLookV = usePreV ? 0 : Math.sin(range(tp, 0.22, 0.44) * Math.PI) * -20;
             const naveLookV = usePreV ? 0 : Math.sin(range(tp, 0.46, 0.76) * Math.PI) * 16;
             const coneDegV = (tangentDegV - 90) + patioLookV + naveLookV;
             yawReading = Math.round((tangentDegV + patioLookV + naveLookV + 360) % 360);
-            const trStrV = `translate(${ptV.x.toFixed(1)}, ${ptV.y.toFixed(1)}) scale(${droneScale.toFixed(3)})`;
+            const trStrV = `translate(${pxV.toFixed(1)}, ${pyV.toFixed(1)}) scale(${droneScale.toFixed(3)})`;
             if (this.traceDroneV._tr !== trStrV) { this.traceDroneV._tr = trStrV; this.traceDroneV.setAttribute("transform", trStrV); }
             if (this.traceDroneRotV) {
               const rotStrV = `rotate(${coneDegV.toFixed(1)})`;
@@ -3414,7 +3545,8 @@
         if (act.lastVis !== vis) { act.lastVis = vis; el.style.visibility = vis; }
         if (act.lastOp !== opStr) { act.lastOp = opStr; el.style.opacity = opStr; }
         if (vis === "visible") {
-          el.style.transform = `translate3d(0, ${((0.5 - t) * 10).toFixed(1)}px, 0)`;
+          const trStr = `translate3d(0, ${((0.5 - t) * 10).toFixed(2)}px, 0)`;
+          if (act._lastTr !== trStr) { act._lastTr = trStr; el.style.transform = trStr; }
         }
       }
     }
@@ -3443,6 +3575,106 @@
       }
     }
 
+    setRepertorioFixedVars(mode) {
+      if (!this.repEl || this.repVarsMode === mode) return;
+      this.repVarsMode = mode;
+      const v = mode === "full" ? "1" : "0";
+      const rs = this.repEl.style;
+      const rc = this._repVars;
+      setCssVar(rs, rc, "--rep-sep-line", v);
+      setCssVar(rs, rc, "--rep-glow-op", v);
+      setCssVar(rs, rc, "--rep-glow-s", mode === "full" ? "1.000" : "0.880");
+      setCssVar(rs, rc, "--rep-head-line", v);
+      setCssVar(rs, rc, "--rep-head-p", v);
+      setCssVar(rs, rc, "--rep-title-p", v);
+      setCssVar(rs, rc, "--rep-title2-p", v);
+      setCssVar(rs, rc, "--rep-desc-p", v);
+      setCssVar(rs, rc, "--rep-rule-p", v);
+      setCssVar(rs, rc, "--rep-lead-frame", v);
+      setCssVar(rs, rc, "--rep-lead-info", v);
+      setCssVar(rs, rc, "--rep-lead-hud", v);
+      setCssVar(rs, rc, "--rep-dock-pulse", "0");
+      setCssVar(rs, rc, "--rep-foot-p", v);
+      const isFull = mode === "full";
+      for (let i = 0; i < this.repCardMeta.length; i++) {
+        const m = this.repCardMeta[i];
+        setCssVar(m.el.style, m.vars, "--rc-p", v);
+        setCssVar(m.el.style, m.vars, "--rc-hud", v);
+        setCssVar(m.el.style, m.vars, "--rc-info", v);
+        if (m.settled !== isFull) {
+          m.settled = isFull;
+          m.el.classList.toggle("is-card-settled", isFull);
+        }
+      }
+    }
+
+    syncRepertorioProgress(u, y) {
+      if (!this.repEl) return;
+      this.repVarsMode = "live";
+      const rs = this.repEl.style;
+      const rc = this._repVars;
+
+      const repVisP = clamp((y + vh - this.repTop) / Math.max(1, vh), 0, 1.5);
+      const sepLine = smooth(range(repVisP, 0.05, 0.56));
+      const glowOp = smooth(range(u, 0.22, 0.86));
+      const glowS = 0.88 + smooth(range(u, 0.22, 0.96)) * 0.12;
+      const headLine = smooth(range(repVisP, 0.04, 0.54));
+      const headP = smooth(range(repVisP, 0.08, 0.50));
+      const titleP = smooth(range(repVisP, 0.13, 0.60));
+      const title2P = smooth(range(repVisP, 0.19, 0.68));
+      const descP = smooth(range(repVisP, 0.24, 0.74));
+      const ruleP = smooth(range(repVisP, 0.20, 0.80));
+
+      const leadFrame = smooth(range(u, 0.36, 0.88));
+      const leadInfo = smooth(range(u, 0.54, 0.95));
+      const leadHud = smooth(range(u, 0.76, 0.985));
+      const dockPulse = Math.sin(smooth(range(u, 0.82, 1.0)) * Math.PI);
+
+      setCssVar(rs, rc, "--rep-sep-line", sepLine.toFixed(3));
+      setCssVar(rs, rc, "--rep-glow-op", glowOp.toFixed(3));
+      setCssVar(rs, rc, "--rep-glow-s", glowS.toFixed(3));
+      setCssVar(rs, rc, "--rep-head-line", headLine.toFixed(3));
+      setCssVar(rs, rc, "--rep-head-p", headP.toFixed(3));
+      setCssVar(rs, rc, "--rep-title-p", titleP.toFixed(3));
+      setCssVar(rs, rc, "--rep-title2-p", title2P.toFixed(3));
+      setCssVar(rs, rc, "--rep-desc-p", descP.toFixed(3));
+      setCssVar(rs, rc, "--rep-rule-p", ruleP.toFixed(3));
+      setCssVar(rs, rc, "--rep-lead-frame", leadFrame.toFixed(3));
+      setCssVar(rs, rc, "--rep-lead-info", leadInfo.toFixed(3));
+      setCssVar(rs, rc, "--rep-lead-hud", leadHud.toFixed(3));
+      setCssVar(rs, rc, "--rep-dock-pulse", dockPulse.toFixed(3));
+
+      const offsets = vw > 1120
+        ? [0.00, 0.11, 0.08, 0.18, 0.27]
+        : (vw > 680 ? [0.00, 0.08, 0.16, 0.20, 0.28] : [0.00, 0.04, 0.04, 0.04, 0.04]);
+
+      for (let i = 0; i < this.repCardMeta.length; i++) {
+        const m = this.repCardMeta[i];
+        const waveStart = 0.38 + (offsets[i] || 0) * 0.48;
+        const waveP = smooth(range(u, waveStart, Math.min(1.0, waveStart + 0.42)));
+        const cardTopOnScreen = this.repTop + m.relTop - y;
+        const visSpan = Math.max(110, Math.min(vh * 0.34, m.height * 0.72));
+        const visP = smooth(clamp((vh - cardTopOnScreen) / visSpan, 0, 1));
+        const rcP = Math.min(waveP, visP);
+        const rcHud = smooth(range(rcP, 0.42, 0.98));
+        const rcInfo = smooth(range(rcP, 0.24, 0.95));
+
+        setCssVar(m.el.style, m.vars, "--rc-p", rcP.toFixed(3));
+        setCssVar(m.el.style, m.vars, "--rc-hud", rcHud.toFixed(3));
+        setCssVar(m.el.style, m.vars, "--rc-info", rcInfo.toFixed(3));
+        const cardSettled = rcP >= 0.992;
+        if (m.settled !== cardSettled) {
+          m.settled = cardSettled;
+          m.el.classList.toggle("is-card-settled", cardSettled);
+        }
+      }
+
+      const footTopOnScreen = this.repTop + this.repFootRelTop - y;
+      const footVis = smooth(clamp((vh - footTopOnScreen) / Math.max(70, vh * 0.20), 0, 1));
+      const footP = Math.min(smooth(range(u, 0.62, 1.0)), footVis);
+      setCssVar(rs, rc, "--rep-foot-p", footP.toFixed(3));
+    }
+
     hidePortal() {
       if (!this.portalEl || this.portalHidden) return;
       this.portalHidden = true;
@@ -3457,7 +3689,7 @@
 
       if (viewportEntry > 0 && !this.traceSet) this.loadTrace();
 
-      if (y + vh < this.top - vh || y > this.repTop + vh * 1.4) {
+      if (y + vh < this.top - vh || y > (this.repEnd || (this.repTop + vh)) + vh * 0.9) {
         syncBufferBadge(this.bufferBadge, false, 100);
         this.hidePortal();
         if (y > this.repTop) {
@@ -3467,9 +3699,11 @@
           this.traceUnifiedCur = 1;
           this.portalFrameCur = this.portalCount - 1;
           this.setRepertorioReveal(true, true, true, true, true);
+          this.setRepertorioFixedVars("full");
         } else {
           this.portalFade = 1;
           this.setRepertorioReveal(false, false, false, false, false);
+          this.setRepertorioFixedVars("zero");
         }
         if (!this.isOffscreen) {
           this.isOffscreen = true;
@@ -3493,6 +3727,7 @@
         this.hidePortal();
         this.portalFade = 1;
         this.setRepertorioReveal(false, false, false, false, false);
+        this.setRepertorioFixedVars("zero");
         if (rawP < -0.005 || viewportEntry < 0.95) {
           this.autoPlaySuspended = false;
           this.subpixelAcc = 0;
@@ -3531,13 +3766,14 @@
         return;
       }
 
-      // Si el usuario ya pasó bastante más abajo de #repertorio
-      if (y > this.repTop + vh * 1.15) {
+      // Si el usuario ya pasó completamente más abajo de #repertorio
+      if (y > (this.repEnd || (this.repTop + vh)) + vh * 0.65) {
         syncBufferBadge(this.bufferBadge, false, 100);
         this.hidePortal();
         this.portalFade = 0;
         this.leadSolidFrames = 0;
         this.setRepertorioReveal(true, true, true, true, true);
+        this.setRepertorioFixedVars("full");
         if (!this.lastPostState) {
           this.lastPostState = true;
           this.lastPreState = false;
@@ -3551,11 +3787,11 @@
           setVisCached(this.traceOverlay, "hidden");
           if (!this.traceBitmapsReleased && this.traceBank) {
             this.traceBitmapsReleased = true;
-            this.traceBank.releaseBitmaps();
+            this.traceBank.releaseBitmaps(true);
           }
           if (!this.portalBitmapsReleased && this.portalBank) {
             this.portalBitmapsReleased = true;
-            this.portalBank.releaseBitmaps();
+            this.portalBank.releaseBitmaps(true);
           }
         }
         this.prevRawP = rawP;
@@ -3576,14 +3812,14 @@
         const curTraceIdx = clamp(Math.round(this.traceFrameCur), 0, this.count - 1);
         const traceBank = this.traceBank || this.ensureTraceBank();
         this.traceBufferReady = this.traceBufferReady
-          ? traceBank.hasReadyBuffer(curTraceIdx, 6, 3)
+          ? traceBank.hasContiguousBlobs(curTraceIdx, 6)
           : traceBank.hasReadyBuffer(curTraceIdx, 32, 10);
 
         const portalBank = this.portalBank || this.ensurePortalBank();
         const curPortalIdx = clamp(Math.round(this.portalFrameCur), 0, this.portalCount - 1);
         this.portalBufferReady = this.portalBufferReady
-          ? portalBank.hasReadyBuffer(curPortalIdx, 4, 2)
-          : portalBank.hasReadyBuffer(curPortalIdx, 18, 6);
+          ? portalBank.hasContiguousBlobs(curPortalIdx, 6)
+          : portalBank.hasReadyBuffer(curPortalIdx, 24, 12);
 
         const overlapEndP = this.overlapEndP ?? 0.078;
         const inCinemaOverlap = rawP < overlapEndP;
@@ -3591,7 +3827,7 @@
         const readyToAdvance = inCinemaOverlap ? true : (inPortalPhase ? this.portalBufferReady : this.traceBufferReady);
         const activeBank = inPortalPhase ? portalBank : traceBank;
         const activeIdx = inPortalPhase ? curPortalIdx : curTraceIdx;
-        const activeNeed = inPortalPhase ? 18 : 32;
+        const activeNeed = inPortalPhase ? 24 : 32;
 
         const blobsMissing = !activeBank.hasContiguousBlobs(activeIdx, activeNeed);
         const isWaitingBuf = !inCinemaOverlap && !readyToAdvance && blobsMissing && !this.autoPlayPaused && !this.autoPlaySuspended && viewportEntry >= 0.94;
@@ -3602,9 +3838,12 @@
         const videoSpanP = Math.max(0.05, this.traceMediaEndP - overlapEndP);
         const videoSpeedScale = (videoSpanP * this.baseDuration) / videoDuration;
         const enterVideo = smooth(range(rawP, overlapEndP, overlapEndP + 0.035));
-        const exitVideo = smooth(range(rawP, this.bridgeStartP - 0.03, this.portalStartP + 0.02));
-        const endDecel = smooth(range(rawP, 0.80, 0.99));
-        const portalSpeedScale = 1.10 - endDecel * 0.26;
+        const portalEndP = this.flightStartP + 0.90 * (this.flightEndP - this.flightStartP);
+        const portalSpanP = Math.max(0.05, portalEndP - this.portalStartP);
+        const portalNaturalDur = (this.portalCount / Math.max(1, this.portalFps || 24)) * 1.06;
+        const targetPortalScale = clamp((portalSpanP * this.baseDuration) / portalNaturalDur, videoSpeedScale, 1.35);
+        const exitVideo = smooth(range(rawP, this.planEndP + 0.004, this.flightStartP));
+        const portalSpeedScale = targetPortalScale;
         const smoothSpeedScale = (0.54 + (videoSpeedScale - 0.54) * enterVideo) * (1 - exitVideo) + portalSpeedScale * exitVideo;
 
         const lenisLead = (lenis && !isVerticalScroller()) ? ((lenis.targetScroll || 0) - y) : 0;
@@ -3661,6 +3900,7 @@
           AssetScheduler.schedulePump();
         }
         const targetTraceF = traceVideoProg * (this.count - 1);
+        this.targetTraceF = targetTraceF;
         const tk = reduce ? 1 : (1 - Math.exp(-26 * dtSec));
         this.traceFrameCur += (targetTraceF - this.traceFrameCur) * tk;
         if (Math.abs(targetTraceF - this.traceFrameCur) < 0.002) this.traceFrameCur = targetTraceF;
@@ -3679,16 +3919,16 @@
         setVisCached(this.traceMediaWrap, traceMediaFade <= 0.005 ? "hidden" : "visible");
         this.setTraceFilter();
 
-        if (traceMediaFade > 0.005 && (Math.abs(this.traceFrameCur - this.lastTraceFrameDrawn) > 0.002 || this.traceDirty)) {
-          this.drawTrace(this.traceFrameCur);
-          this.lastTraceFrameDrawn = this.traceFrameCur;
-
-          const f = Math.round(this.traceFrameCur);
-          if (f !== this.lastTraceHudFrame) {
-            this.lastTraceHudFrame = f;
-            setTextCached(this.traceFrEl, this._txtCache, "tFr", pad(f + 1, 3));
-            if (Math.abs(f - (this.lastTracePumpFrame ?? -999)) >= 4) {
-              this.lastTracePumpFrame = f;
+        if (traceMediaFade > 0.005) {
+          const targetTraceIdx = Math.round(this.traceFrameCur);
+          if (targetTraceIdx !== this.lastTraceFrameDrawn || !this.lastTraceDrawnExact || this.traceDirty) {
+            this.drawTrace(this.traceFrameCur);
+          }
+          if (targetTraceIdx !== this.lastTraceHudFrame) {
+            this.lastTraceHudFrame = targetTraceIdx;
+            setTextCached(this.traceFrEl, this._txtCache, "tFr", pad(targetTraceIdx + 1, 3));
+            if (Math.abs(targetTraceIdx - (this.lastTracePumpFrame ?? -999)) >= 4) {
+              this.lastTracePumpFrame = targetTraceIdx;
               AssetScheduler.schedulePump();
             }
           }
@@ -3696,15 +3936,19 @@
         const pctVal = Math.round(tracePlanProg * 1000) / 10;
         if (pctVal !== this.lastTracePctVal) {
           this.lastTracePctVal = pctVal;
-          if (this.traceScrubFill) this.traceScrubFill.style.width = `${pctVal}%`;
-          if (this.traceScrub) this.traceScrub.setAttribute("aria-valuenow", String(Math.round(pctVal)));
+          if (this.traceScrubFill) this.traceScrubFill.style.transform = `translate3d(${(pctVal - 100).toFixed(2)}%, 0, 0)`;
+          const ariaPct = Math.round(pctVal);
+          if (this.traceScrub && ariaPct !== this.lastTraceAriaPct) {
+            this.lastTraceAriaPct = ariaPct;
+            this.traceScrub.setAttribute("aria-valuenow", String(ariaPct));
+          }
         }
       } else {
         setVisCached(this.traceMediaWrap, "hidden");
         setCssVar(this.traceMediaWrap.style, this._mediaVars, "--tr-trace-media-op", "0");
         if (!this.traceBitmapsReleased && this.traceBank) {
           this.traceBitmapsReleased = true;
-          this.traceBank.releaseBitmaps();
+          this.traceBank.releaseBitmaps(true);
         }
       }
 
@@ -3714,42 +3958,41 @@
         }
       }
 
-      // Acople continuo 100% ligado al scroll ("al dedo") hacia Card 1
+      // Acople continuo en curva única C2 hacia Card 1 + coreografía de Sección 5
       if (reduce) {
         this.hidePortal();
         const on = y >= this.repTop - vh * 0.5;
         this.setRepertorioReveal(on, on, on, on, true);
+        this.setRepertorioFixedVars("full");
         this.needsVisualSync = false;
         return;
       }
 
-      const shrinkRaw = range(this.progCur, this.shrinkStartP, this.shrinkEndP);
-      const dockRaw = range(this.progCur, this.dockStartP, this.dockEndP);
-      const shrinkT = smootherstep(shrinkRaw);
-      const dockGeoT = smootherstep(dockRaw);
+      const u = clamp((this.progCur - this.flightStartP) / Math.max(0.001, this.flightEndP - this.flightStartP), 0, 1);
 
       // Relevo progresivo y sin parpadeos: Card 1 enciende sólido antes de disolver el portal
-      const escapingUp = dockRaw < 0.975;
+      const escapingUp = u < 0.965;
       if (escapingUp) {
         this.portalFade = 1;
         this.leadSolidFrames = 0;
       } else {
         this.leadSolidFrames++;
-        const scrollCrossfade = 1 - smooth(range(dockRaw, 0.975, 0.999));
+        const scrollCrossfade = 1 - smooth(range(u, 0.965, 0.998));
         if (this.leadSolidFrames >= 1) {
           this.portalFade = Math.min(scrollCrossfade, Math.max(0, this.portalFade - dtSec / 0.12));
         }
       }
 
       const portalReady = this.hasPortalCanvas && this.portalFade >= 0.99;
-      const isWake = shrinkT >= 0.28;
-      const isColor = dockRaw >= (this.isPortraitLayout ? 0.42 : 0.34);
-      const isLeadSolid = dockRaw >= 0.960 || (escapingUp && !portalReady);
-      const isDocked = dockRaw >= 0.985 || this.portalFade <= 0.65;
-      const isSettled = dockRaw >= 0.994 && this.portalFade <= 0.05;
+      const isWake = u >= 0.20;
+      const isColor = u >= 0.52;
+      const isLeadSolid = u >= 0.945 || (escapingUp && !portalReady);
+      const isDocked = u >= 0.980 || this.portalFade <= 0.65;
+      const isSettled = u >= 0.994 && this.portalFade <= 0.05;
       this.setRepertorioReveal(isWake, isColor, isLeadSolid, isDocked, isSettled);
+      this.syncRepertorioProgress(u, y);
 
-      const portalActive = bridgeWakeT > 0.10 && !(dockRaw >= 0.996 && this.portalFade <= 0.005);
+      const portalActive = bridgeWakeT > 0.10 && !(u >= 0.996 && this.portalFade <= 0.005);
       if (!portalActive) {
         this.hidePortal();
         this.needsVisualSync = false;
@@ -3773,20 +4016,21 @@
       }
 
       // Toma 1 (casona-lago): sigue 1:1 al scroll y asienta en el frame 118 justo antes del relevo en Card 1
-      const portalEndP = this.dockStartP + 0.88 * (this.dockEndP - this.dockStartP);
+      const portalEndP = this.flightStartP + 0.90 * (this.flightEndP - this.flightStartP);
       const portalPlayT = clamp((this.progCur - this.portalStartP) / Math.max(0.001, portalEndP - this.portalStartP), 0, 1);
       const targetPortalF = portalPlayT * (this.portalCount - 1);
+      this.targetPortalF = targetPortalF;
       const pk = 1 - Math.exp(-36 * dtSec);
       this.portalFrameCur += (targetPortalF - this.portalFrameCur) * pk;
       if (Math.abs(targetPortalF - this.portalFrameCur) < 0.002 || (portalPlayT >= 0.995 && Math.abs(targetPortalF - this.portalFrameCur) < 0.35)) {
         this.portalFrameCur = targetPortalF;
       }
 
-      if (Math.abs(this.portalFrameCur - this.lastPortalDrawnIdx) > 0.002 || this.portalDirty) {
+      const targetPortalIdx = Math.round(this.portalFrameCur);
+      if (targetPortalIdx !== this.lastPortalDrawnIdx || !this.lastPortalDrawnExact || this.portalDirty) {
         this.drawPortal(this.portalFrameCur);
-        const pf = Math.round(this.portalFrameCur);
-        if (Math.abs(pf - (this.lastPortalPumpFrame ?? -999)) >= 4) {
-          this.lastPortalPumpFrame = pf;
+        if (Math.abs(targetPortalIdx - (this.lastPortalPumpFrame ?? -999)) >= 4) {
+          this.lastPortalPumpFrame = targetPortalIdx;
           AssetScheduler.schedulePump();
         }
       }
@@ -3795,55 +4039,69 @@
       const tpOp = wakeOp * this.portalFade;
       const tpVeil = (1 - smooth(range(bridgeWakeT, 0.16, 0.54))) * 0.86;
 
-      // 1) Fullscreen exacto al nacer -> Cuadro horizontal 16:9 centrado con desaceleración C2
-      const stage1W = vw + (this.centerW - vw) * shrinkT;
-      const stage1H = vh + (this.centerH - vh) * shrinkT;
-      const stage1Cx = vw * 0.5;
-      const stage1Cy = vh * (0.5 - shrinkT * (this.isPortraitLayout ? 0.05 : 0.025));
+      // Trayectoria continua C2 en curva única: Fullscreen -> Arco aéreo editorial -> Card 1 (sin frenada intermedia)
+      const t = smootherstep(u);
+      const cubicBez = (p0, p1, p2, p3, s) => {
+        const inv = 1 - s;
+        return inv * inv * inv * p0 + 3 * inv * inv * s * p1 + 3 * inv * s * s * p2 + s * s * s * p3;
+      };
 
-      // 2) Cuadro horizontal centrado -> 1ª Tarjeta (trayectoria continua directa al centro real de Card 1)
+      const hasLead = this.leadW > 20 && this.leadH > 20;
+      const targetW = hasLead ? this.leadW : this.centerW;
+      const targetH = hasLead ? this.leadH : this.centerH;
+      const leadRatio = targetH / Math.max(1, targetW);
+
+      const w1 = this.isPortraitLayout
+        ? Math.min(vw * 0.84, this.centerW * 1.06)
+        : Math.max(targetW * 1.12, Math.min(vw * 0.72, this.centerW * 1.22));
+      const w2 = this.isPortraitLayout
+        ? this.centerW + (targetW - this.centerW) * 0.68
+        : targetW + (this.centerW - targetW) * 0.25;
+      const h1 = w1 * leadRatio;
+      const h2 = w2 * leadRatio;
+
+      const curW = cubicBez(vw, w1, w2, targetW, t);
+      const curH = cubicBez(vh, h1, h2, targetH, t);
+
       const finalCx = this.leadCenterX || (vw * 0.5);
       const finalCy = this.leadRelCenterY || (vh * 0.45);
       const actualScrollRemain = this.repTop - y;
       const cardScreenCy = finalCy + actualScrollRemain;
-      const dockCyT = smootherstep(Math.pow(dockRaw, 1.35));
-      const dockImgEase = smooth(range(dockRaw, 0, 0.90));
 
-      const curW = dockRaw > 0
-        ? (this.centerW + (this.leadW - this.centerW) * dockGeoT)
-        : stage1W;
-      const curH = dockRaw > 0
-        ? (this.centerH + (this.leadH - this.centerH) * dockGeoT)
-        : stage1H;
-      const curCx = stage1Cx + (finalCx - stage1Cx) * dockGeoT;
-      const curCy = dockRaw > 0
-        ? (stage1Cy + (cardScreenCy - stage1Cy) * dockCyT)
-        : stage1Cy;
+      const curCx = cubicBez(
+        vw * 0.5,
+        vw * 0.5 + (finalCx - vw * 0.5) * 0.08,
+        vw * 0.5 + (finalCx - vw * 0.5) * 0.88,
+        finalCx,
+        t
+      );
+      const dockBlend = smootherstep(Math.pow(range(u, 0.48, 1.0), 1.65));
+      const airLift = -vh * (this.isPortraitLayout ? 0.055 : 0.042) * Math.sin(t * Math.PI);
+      const curCy = (vh * 0.5) * (1 - dockBlend) + cardScreenCy * dockBlend + airLift;
 
-      let frameW, frameH, scaleX, scaleY;
-      if (dockRaw > 0 && this.leadW > 20 && this.leadH > 20) {
-        frameW = this.leadW;
-        frameH = this.leadH;
-        scaleX = curW / frameW;
-        scaleY = curH / frameH;
-      } else {
-        frameW = curW;
-        frameH = curH;
-        scaleX = 1;
-        scaleY = 1;
-      }
+      // Usar curW x curH directamente evita el doble recorte 8:7 -> 16:9 -> vertical de object-fit: cover
+      const frameW = curW;
+      const frameH = curH;
+      const scaleX = 1;
+      const scaleY = 1;
       const curX = curCx - frameW * 0.5;
       const curY = curCy - frameH * 0.5;
 
-      const rScaleComp = Math.max(0.5, scaleX);
-      const rTop = (shrinkT * 10) / rScaleComp;
-      const rBot = (shrinkT * 10 * (1 - dockGeoT)) / rScaleComp;
-      const borderOp = shrinkT * 0.22 * (1 - smooth(range(dockRaw, 0.22, 0.82)));
-      const shadowOp = shrinkT * 0.68 * (1 - smooth(range(dockRaw, 0.28, 0.86)));
-      const marksOp = smooth(range(shrinkT, 0.26, 0.78)) * (1 - smooth(range(shrinkRaw, 0.82, 1.0))) * (dockRaw > 0 ? 0 : 1);
-      const auraOp = smooth(range(shrinkT, 0.22, 0.82)) * (1 - smooth(range(dockRaw, 0.10, 0.72)));
-      const cardShadeOp = smooth(range(dockRaw, 0.30, 0.88));
-      const imgScale = 1.035 - shrinkT * 0.025 - dockImgEase * 0.010 + (1 - wakeOp) * 0.02;
+      const midRound = smooth(range(u, 0.08, 0.40));
+      const botFlatten = smooth(range(u, 0.62, 0.96));
+      const rTop = Math.round(midRound * 9.5 * 2) / 2;
+      const rBot = Math.round(midRound * (1 - botFlatten) * 9.5 * 2) / 2;
+
+      const borderOp = smooth(range(u, 0.08, 0.36)) * (0.28 - smooth(range(u, 0.68, 0.96)) * 0.18);
+      const auraOp = smooth(range(u, 0.08, 0.44)) * (1 - smooth(range(u, 0.64, 0.98)));
+      const cardShadeOp = smooth(range(u, 0.62, 0.96));
+      const sheenT = range(u, 0.14, 0.86);
+      const sheenOp = Math.sin(sheenT * Math.PI) * 0.85;
+      const sheenX = -110 + smooth(sheenT) * 220;
+
+      const imgScale = 1.035 - smooth(range(u, 0.0, 0.95)) * 0.035 + (1 - wakeOp) * 0.015;
+      const imgScaleX = imgScale;
+      const imgScaleY = imgScale;
 
       const ps = this.portalEl.style;
       const pc = this._portalVars;
@@ -3864,14 +4122,17 @@
       setCssVar(fs, fc, "--tp-br", `${rBot.toFixed(1)}px`);
       setCssVar(fs, fc, "--tp-bl", `${rBot.toFixed(1)}px`);
       setCssVar(fs, fc, "--tp-border", borderOp.toFixed(3));
-      setCssVar(fs, fc, "--tp-shadow", shadowOp.toFixed(3));
-      setCssVar(fs, fc, "--tp-marks", marksOp.toFixed(3));
       setCssVar(fs, fc, "--tp-veil", tpVeil.toFixed(3));
       setCssVar(fs, fc, "--tp-card-shade", cardShadeOp.toFixed(3));
       setCssVar(fs, fc, "--tp-vig", (1 - cardShadeOp).toFixed(3));
-      setCssVar(fs, fc, "--tp-ims", imgScale.toFixed(4));
+      setCssVar(fs, fc, "--tp-sheen-op", sheenOp.toFixed(3));
+      setCssVar(fs, fc, "--tp-sheen-x", `${sheenX.toFixed(1)}%`);
+      setCssVar(fs, fc, "--tp-imsx", imgScaleX.toFixed(4));
+      setCssVar(fs, fc, "--tp-imsy", imgScaleY.toFixed(4));
+      setCssVar(as, ac, "--tp-ax", `${curCx.toFixed(1)}px`);
+      setCssVar(as, ac, "--tp-ay", `${curCy.toFixed(1)}px`);
       setCssVar(as, ac, "--tp-aura-op", auraOp.toFixed(3));
-      setCssVar(as, ac, "--tp-aura-s", (0.90 + shrinkT * 0.14 - dockGeoT * 0.08).toFixed(3));
+      setCssVar(as, ac, "--tp-aura-s", (0.90 + Math.sin(t * Math.PI) * 0.16).toFixed(3));
 
       this.needsVisualSync = false;
     }
@@ -4163,6 +4424,7 @@
       tr.portalFade = 0;
       tr.hidePortal();
       tr.setRepertorioReveal(true, true, true, true, true);
+      tr.setRepertorioFixedVars("full");
     }
     const wasOpen = body.classList.contains("index-open");
     if (wasOpen) {
@@ -4490,7 +4752,30 @@
     measureEditorial();
     measureSeqs();
     needsEditorialSync = true;
+    if (typeof wakeLoop === "function") wakeLoop();
   }
+
+  /* ---------------------------------------------------------
+     Loop principal (60/120fps reactivo, se duerme en reposo absoluto)
+     --------------------------------------------------------- */
+  let last = performance.now();
+  let lastY = 0, lastPumpY = -9999, lastPumpT = 0, navAcc = 0, currentNavId = "";
+  let isNavHidden = false;
+  let isNavLight = false;
+  let rafId = 0;
+  let lastActivityAt = last;
+  let lastEstLitMask = -1;
+  const edTxtCache = {};
+
+  function wakeLoop() {
+    lastActivityAt = performance.now();
+    if (!rafId && !document.hidden) {
+      last = lastActivityAt;
+      if (lenis) lenis.time = lastActivityAt;
+      rafId = requestAnimationFrame(loop);
+    }
+  }
+  window.__wakeMainLoop = wakeLoop;
 
   let rT, lastW = vw;
   addEventListener("resize", () => {
@@ -4505,22 +4790,20 @@
   if (document.fonts) document.fonts.ready.then(measureAll);
   measureAll();
 
-  /* ---------------------------------------------------------
-     Loop principal (60fps, pausado en segundo plano, sin escrituras DOM en reposo)
-     --------------------------------------------------------- */
-  let last = performance.now();
-  let lastY = 0, lastPumpY = -9999, lastPumpT = 0, navAcc = 0, currentNavId = "";
-  let isNavHidden = false;
-  let isNavLight = false;
-  let rafId = 0;
-  let lastEstLitMask = -1;
-  const edTxtCache = {};
+  addEventListener("scroll", wakeLoop, { passive: true });
+  if (scrollContainer) scrollContainer.addEventListener("scroll", wakeLoop, { passive: true });
+  addEventListener("wheel", wakeLoop, { passive: true });
+  addEventListener("pointerdown", wakeLoop, { passive: true });
+  addEventListener("touchstart", wakeLoop, { passive: true });
+  addEventListener("touchmove", wakeLoop, { passive: true });
+  addEventListener("keydown", wakeLoop, { passive: true });
+  if (finePointer) addEventListener("mousemove", wakeLoop, { passive: true });
 
   function loop(now) {
     rafId = 0;
     if (document.hidden) return;
     hybridFrameId++;
-    const dt = Math.min(0.1, (now - last) / 1000);
+    const dt = Math.min(0.1, Math.max(0.001, (now - last) / 1000));
     last = now;
     if (lenis && !isVerticalScroller()) lenis.raf(now);
     const y = scrollY();
@@ -4533,11 +4816,14 @@
       AssetScheduler.schedulePump();
     }
 
-    if (finePointer && cursor && (Math.abs(mx - cx) > 0.05 || Math.abs(my - cy) > 0.05 || Math.abs(mx - rx) > 0.05 || Math.abs(my - ry) > 0.05)) {
-      cx += (mx - cx) * 0.22;
-      cy += (my - cy) * 0.22;
-      rx += (mx - rx) * 0.11;
-      ry += (my - ry) * 0.11;
+    const cursorMoving = finePointer && cursor && (Math.abs(mx - cx) > 0.05 || Math.abs(my - cy) > 0.05 || Math.abs(mx - rx) > 0.05 || Math.abs(my - ry) > 0.05);
+    if (cursorMoving) {
+      const cAlpha = 1 - Math.exp(-15 * dt);
+      const rAlpha = 1 - Math.exp(-7.5 * dt);
+      cx += (mx - cx) * cAlpha;
+      cy += (my - cy) * cAlpha;
+      rx += (mx - rx) * rAlpha;
+      ry += (my - ry) * rAlpha;
       cursor.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
       if (cursorRing) {
         const cVel = Math.hypot(mx - rx, my - ry);
@@ -4599,13 +4885,17 @@
         if (erBottom > -80 && erTop < vh + 80) {
           const estP = clamp((vh * 0.85 - erTop) / Math.max(1, estudioHeight + vh * 0.25));
           const axisP = clamp((vh * 0.78 - erTop) / Math.max(1, estudioHeight * 0.88));
-          estudioSec.style.setProperty("--estudio-axis", axisP.toFixed(3));
-          estudioSec.style.setProperty("--solar-dash", (1 - estP).toFixed(3));
+          const axisStr = axisP.toFixed(3);
+          const dashStr = (1 - estP).toFixed(3);
+          if (estudioSec._axis !== axisStr) { estudioSec._axis = axisStr; estudioSec.style.setProperty("--estudio-axis", axisStr); }
+          if (estudioSec._sdash !== dashStr) { estudioSec._sdash = dashStr; estudioSec.style.setProperty("--solar-dash", dashStr); }
 
           if (solarSun) {
             const theta = Math.PI * (1 - estP);
-            solarSun.setAttribute("cx", (70 + 58 * Math.cos(theta)).toFixed(1));
-            solarSun.setAttribute("cy", (64 - 58 * Math.sin(theta)).toFixed(1));
+            const sx = (70 + 58 * Math.cos(theta)).toFixed(1);
+            const sy = (64 - 58 * Math.sin(theta)).toFixed(1);
+            if (solarSun._sx !== sx) { solarSun._sx = sx; solarSun.setAttribute("cx", sx); }
+            if (solarSun._sy !== sy) { solarSun._sy = sy; solarSun.setAttribute("cy", sy); }
           }
           setTextCached(solarDeg, edTxtCache, "sDeg", `${Math.round(12 + Math.sin(estP * Math.PI) * 56)}°`);
           if (solarHour) {
@@ -4614,18 +4904,21 @@
           }
           if (principlesFill) {
             const prP = clamp((vh * 0.68 - erTop - estudioHeight * 0.28) / Math.max(1, estudioHeight * 0.45));
-            principlesFill.style.transform = `scaleX(${prP.toFixed(3)})`;
+            const prStr = `scaleX(${prP.toFixed(3)})`;
+            if (principlesFill._tr !== prStr) { principlesFill._tr = prStr; principlesFill.style.transform = prStr; }
           }
           let litMask = 0;
           principleCards.forEach((card, idx) => {
             const crTop = (card._docTop || 0) - y;
             const crH = card._height || 200;
             const cp = clamp((vh * 0.86 - crTop) / Math.max(1, crH * 1.15));
-            card.style.setProperty("--path-dash", (120 * (1 - cp)).toFixed(1));
+            const pdStr = (120 * (1 - cp)).toFixed(1);
+            if (card._pd !== pdStr) { card._pd = pdStr; card.style.setProperty("--path-dash", pdStr); }
             if (cp > 0.35) litMask |= (1 << idx);
             if (!reduce) {
               const rel = (crTop + crH * 0.5 - vh * 0.5) / vh;
-              card.style.setProperty("--prin-y", `${(rel * (6 + (idx - 1) * 5)).toFixed(1)}px`);
+              const pyStr = `${(rel * (6 + (idx - 1) * 5)).toFixed(2)}px`;
+              if (card._py !== pyStr) { card._py = pyStr; card.style.setProperty("--prin-y", pyStr); }
             }
           });
           if (litMask !== lastEstLitMask) {
@@ -4640,8 +4933,10 @@
         const frBottom = frTop + footHeight;
         if (frBottom > -60 && frTop < vh + 60) {
           const fp = clamp((vh - frTop) / Math.max(1, footHeight + vh * 0.35));
-          footMark.style.setProperty("--foot-y", `${((1 - fp) * 16).toFixed(1)}px`);
-          footMark.style.setProperty("--foot-shine", `${(15 + fp * 75).toFixed(1)}%`);
+          const fyStr = `${((1 - fp) * 16).toFixed(2)}px`;
+          const fsStr = `${(15 + fp * 75).toFixed(1)}%`;
+          if (footMark._fy !== fyStr) { footMark._fy = fyStr; footMark.style.setProperty("--foot-y", fyStr); }
+          if (footMark._fs !== fsStr) { footMark._fs = fsStr; footMark.style.setProperty("--foot-shine", fsStr); }
         }
       }
 
@@ -4657,7 +4952,10 @@
         const head = p * (b.words.length + 1.4);
         b.words.forEach((w, i) => {
           const op = (0.35 + clamp((head - i) / 1.4) * 0.65).toFixed(3);
-          w.style.setProperty("--o", op);
+          if (w._lastO !== op) {
+            w._lastO = op;
+            w.style.setProperty("--o", op);
+          }
         });
       });
 
@@ -4667,8 +4965,14 @@
           const rBottom = rTop + b.height;
           if (rBottom < -60 || rTop > vh + 60) return;
           const relY = (rTop + b.height * 0.5 - vh * 0.5) / vh;
-          if (b.lines[0]) b.lines[0].style.setProperty("--ln-shift", `${(relY * -10).toFixed(1)}px`);
-          if (b.lines[1]) b.lines[1].style.setProperty("--ln-shift", `${(relY * 14).toFixed(1)}px`);
+          if (b.lines[0]) {
+            const s0 = `${(relY * -10).toFixed(2)}px`;
+            if (b.lines[0]._sh !== s0) { b.lines[0]._sh = s0; b.lines[0].style.setProperty("--ln-shift", s0); }
+          }
+          if (b.lines[1]) {
+            const s1 = `${(relY * 14).toFixed(2)}px`;
+            if (b.lines[1]._sh !== s1) { b.lines[1]._sh = s1; b.lines[1].style.setProperty("--ln-shift", s1); }
+          }
         });
       }
       needsEditorialSync = false;
@@ -4677,14 +4981,47 @@
     for (let i = 0; i < sequences.length; i++) sequences[i].update(dt, isScrolling);
     for (let i = 0; i < traceReels.length; i++) traceReels[i].update(dt, isScrolling);
 
+    let seqStillAnimating = false;
+    for (let i = 0; i < sequences.length; i++) {
+      const s = sequences[i];
+      if (!s.isOffscreen && (s.dirty || s.needsVisualSync || (s.targetF !== undefined && Math.abs(s.targetF - s.cur) > 0.004))) {
+        seqStillAnimating = true;
+        break;
+      }
+    }
+    if (!seqStillAnimating) {
+      for (let i = 0; i < traceReels.length; i++) {
+        const tr = traceReels[i];
+        if (!tr.isOffscreen && (
+          tr.traceDirty
+          || tr.portalDirty
+          || tr.needsVisualSync
+          || (!tr.portalHidden && tr.portalFade > 0.005 && tr.portalFade < 0.995)
+          || (tr.targetTraceF !== undefined && Math.abs(tr.targetTraceF - tr.traceFrameCur) > 0.004)
+          || (tr.targetPortalF !== undefined && Math.abs(tr.targetPortalF - tr.portalFrameCur) > 0.004)
+        )) {
+          seqStillAnimating = true;
+          break;
+        }
+      }
+    }
+
+    const hasMotion = isScrolling
+      || cursorMoving
+      || hybridOwnerFrame === hybridFrameId
+      || (lenis && (lenis.isScrolling || Math.abs((lenis.targetScroll || 0) - y) > 0.5))
+      || seqStillAnimating
+      || now < navigatingUntil;
+
+    if (hasMotion) lastActivityAt = now;
     lastY = y;
-    rafId = requestAnimationFrame(loop);
-  }
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && !rafId) {
-      last = performance.now();
+
+    if (hasMotion || (now - lastActivityAt) < 350) {
       rafId = requestAnimationFrame(loop);
     }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) wakeLoop();
   });
-  rafId = requestAnimationFrame(loop);
+  wakeLoop();
 })();

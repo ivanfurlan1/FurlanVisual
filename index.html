@@ -12,7 +12,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Bodoni+Moda:ital,opsz,wght@0,6..96,400..500;1,6..96,400..500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="preload" as="image" href="assets/seq/estrenar/poster.jpg?v=1795677196" media="(min-aspect-ratio: 9/10)">
   <link rel="preload" as="image" href="assets/seq/estrenar/poster-pt.jpg?v=1795677196" media="(max-aspect-ratio: 9/10)">
-  <link rel="stylesheet" href="css/styles.css?v=2026112721">
+  <link rel="stylesheet" href="css/styles.css?v=2026112810">
 </head>
 <body class="is-loading">
 
@@ -862,7 +862,7 @@
       </div>
     </section>
 
-    <!-- Portal cinematográfico de transición: Pantalla completa -> Cuadro centrado -> 1ª tarjeta -->
+    <!-- Portal cinematográfico de transición: Pantalla completa -> Vuelo continuo -> 1ª tarjeta -->
     <div class="tr-portal" data-tr-portal aria-hidden="true">
       <div class="tr-portal__aura" data-tr-portal-aura></div>
       <div class="tr-portal__frame" data-tr-portal-frame>
@@ -874,13 +874,8 @@
         </div>
         <div class="tr-portal__vignette" aria-hidden="true"></div>
         <div class="tr-portal__card-shade" aria-hidden="true"></div>
+        <div class="tr-portal__sheen" aria-hidden="true"></div>
         <div class="tr-portal__lead-veil" aria-hidden="true"></div>
-        <div class="tr-portal__marks" aria-hidden="true">
-          <span class="seq__mark seq__mark--tl"></span>
-          <span class="seq__mark seq__mark--tr"></span>
-          <span class="seq__mark seq__mark--bl"></span>
-          <span class="seq__mark seq__mark--br"></span>
-        </div>
       </div>
     </div>
 
@@ -889,6 +884,7 @@
          Frame único nítido + Play + link directo a YouTube 4K
          ===================================================== -->
     <section class="repertorio" id="repertorio" aria-label="Portafolio de producciones audiovisuales">
+      <div class="repertorio__glow" aria-hidden="true"></div>
       <div class="wrap">
         <header class="repertorio__head">
             <div class="runhead runhead--dark" data-rep-head>
@@ -898,7 +894,7 @@
             </div>
             <div class="repertorio__intro" data-rep-intro>
               <div class="repertorio__intro-left">
-                <h2 class="display display--sm">Trabajos <em>seleccionados.</em></h2>
+                <h2 class="display display--sm"><span class="rep-title__ln"><span>Trabajos</span></span> <span class="rep-title__ln rep-title__ln--2"><span><em>seleccionados.</em></span></span></h2>
               </div>
               <p class="repertorio__desc">Producciones completas en arquitectura, espacios comerciales, eventos y exteriores. Tocá cualquier pieza para verla en YouTube.</p>
             </div>
@@ -906,6 +902,8 @@
 
           <div class="repertorio__grid">
             <a class="rep-card rep-card--lead" href="https://www.youtube.com/watch?v=e2QwapgAQf4" target="_blank" rel="noopener noreferrer" data-rep-lead data-video-trigger data-video-title="Casa del Lago" data-cursor="Ver film" aria-label="Casa del Lago — Ver en YouTube">
+              <span class="rep-card__dock-ring" aria-hidden="true"></span>
+              <span class="rep-card__sheen" aria-hidden="true"></span>
               <div class="rep-card__screen">
                 <img class="rep-card__poster" src="assets/seq/casona-lago/md/0118.webp?v=1795677209" alt="Casa del Lago — Vista aérea de piscina y fachada" loading="eager" decoding="async">
                 <div class="rep-card__hud-top">
@@ -925,6 +923,7 @@
             </a>
 
             <a class="rep-card" href="https://www.youtube.com/watch?v=e2QwapgAQf4" target="_blank" rel="noopener noreferrer" data-rep-card="1" data-video-trigger data-video-title="Recorrido Residencial" data-cursor="Ver film" aria-label="Recorrido Residencial — Ver en YouTube">
+              <span class="rep-card__sheen" aria-hidden="true"></span>
               <div class="rep-card__screen">
                 <img class="rep-card__poster" src="assets/stills/casa-hudson/0350.webp" alt="Recorrido residencial interior y jardín" loading="lazy" decoding="async">
                 <div class="rep-card__hud-top">
@@ -944,6 +943,7 @@
             </a>
 
             <a class="rep-card" href="https://www.youtube.com/watch?v=e2QwapgAQf4" target="_blank" rel="noopener noreferrer" data-rep-card="2" data-video-trigger data-video-title="Espacio Comercial" data-cursor="Ver film" aria-label="Espacio Comercial — Ver en YouTube">
+              <span class="rep-card__sheen" aria-hidden="true"></span>
               <div class="rep-card__screen">
                 <img class="rep-card__poster" src="assets/stills/anacleto/0457.webp" alt="Vuelo interior con iluminación arquitectónica" loading="lazy" decoding="async">
                 <div class="rep-card__hud-top">
@@ -963,6 +963,7 @@
             </a>
 
             <a class="rep-card" href="https://www.youtube.com/watch?v=e2QwapgAQf4" target="_blank" rel="noopener noreferrer" data-rep-card="3" data-video-trigger data-video-title="Vivienda Minimalista" data-cursor="Ver film" aria-label="Vivienda Minimalista — Ver en YouTube">
+              <span class="rep-card__sheen" aria-hidden="true"></span>
               <div class="rep-card__screen">
                 <img class="rep-card__poster" src="assets/stills/residencia-los-robles/0265.webp" alt="Vivienda contemporánea — Galería y piscina" loading="lazy" decoding="async">
                 <div class="rep-card__hud-top">
@@ -982,6 +983,7 @@
             </a>
 
             <a class="rep-card" href="https://www.youtube.com/watch?v=e2QwapgAQf4" target="_blank" rel="noopener noreferrer" data-rep-card="4" data-video-trigger data-video-title="Villa Epecuén" data-cursor="Ver film" aria-label="Villa Epecuén — Ver en YouTube">
+              <span class="rep-card__sheen" aria-hidden="true"></span>
               <div class="rep-card__screen">
                 <img class="rep-card__poster" src="assets/stills/epecuen/0090.webp" alt="Villa Epecuén — Vuelo FPV entre ruinas" loading="lazy" decoding="async">
                 <div class="rep-card__hud-top">
@@ -1001,6 +1003,7 @@
             </a>
 
             <a class="rep-card" href="https://www.youtube.com/watch?v=e2QwapgAQf4" target="_blank" rel="noopener noreferrer" data-rep-card="5" data-video-trigger data-video-title="Espacio Vonharv" data-cursor="Ver film" aria-label="Espacio Vonharv — Ver en YouTube">
+              <span class="rep-card__sheen" aria-hidden="true"></span>
               <div class="rep-card__screen">
                 <img class="rep-card__poster" src="assets/stills/vonharv/0080.webp" alt="Espacio Vonharv — Cobertura de evento corporativo" loading="lazy" decoding="async">
                 <div class="rep-card__hud-top">
@@ -1278,6 +1281,6 @@
   </div>
 
   <script src="https://unpkg.com/lenis@1.1.13/dist/lenis.min.js" defer></script>
-  <script src="js/main.js?v=2026112721" defer></script>
+  <script src="js/main.js?v=2026112810" defer></script>
 </body>
 </html>
