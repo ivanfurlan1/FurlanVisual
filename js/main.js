@@ -190,7 +190,7 @@
   let hybridFrameId = 0;
   let hybridOwnerFrame = -1;
 
-  // Controlador táctil suavizado con límite de velocidad para evitar deslizamientos bruscos
+  // Controlador táctil adaptativo, sin reflows en el loop (60/120fps)
   let touchScrollActive = false;
   let touchGestureLocked = false;
   let touchInertiaActive = false;
@@ -201,34 +201,36 @@
   let touchTargetY = 0;
   let touchCurrentY = 0;
   let touchVel = 0;
+  let touchInertiaFriction = 2.6;
+  let touchTotalDy = 0;
+  let touchDirRecorded = false;
+  let lastTouchSwipeDir = 0;
+  let lastTouchSwipeAt = 0;
+  let touchStreak = 0;
   let touchIgnoreGesture = false;
+  let activeScrubCount = 0;
+  let cachedMaxScroll = 0;
+  let lastAppliedScrollY = -1;
 
-  const getScrollMetrics = () => {
+  const refreshMaxScroll = () => {
     if (scrollContainer && isVerticalScroller()) {
-      return {
-        el: scrollContainer,
-        current: scrollContainer.scrollTop,
-        max: Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight),
-      };
+      cachedMaxScroll = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
+    } else {
+      cachedMaxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     }
-    const docEl = document.documentElement;
-    return {
-      el: window,
-      current: window.scrollY,
-      max: Math.max(0, docEl.scrollHeight - window.innerHeight),
-    };
+    return cachedMaxScroll;
   };
 
   const applyNativeScrollY = (val) => {
-    const { el, max } = getScrollMetrics();
-    const clamped = clamp(val, 0, max);
-    if (el === window) {
-      window.scrollTo(0, clamped);
-    } else {
-      el.scrollTop = clamped;
-    }
-    if (lenis && !isVerticalScroller()) {
-      lenis.scrollTo(clamped, { immediate: true });
+    const clamped = clamp(val, 0, cachedMaxScroll);
+    if (Math.abs(clamped - lastAppliedScrollY) >= 0.35 || clamped === 0 || clamped === cachedMaxScroll) {
+      lastAppliedScrollY = clamped;
+      if (scrollContainer && isVerticalScroller()) {
+        scrollContainer.scrollTop = clamped;
+      } else {
+        window.scrollTo(0, clamped);
+        if (lenis) lenis.scrollTo(clamped, { immediate: true });
+      }
     }
     return clamped;
   };
@@ -288,11 +290,15 @@
     }
     touchInertiaActive = false;
     touchVel = 0;
+    refreshMaxScroll();
     touchCurrentY = touchTargetY = scrollY();
+    lastAppliedScrollY = touchCurrentY;
     touchStartX = e.touches[0].clientX;
     touchStartY = e.touches[0].clientY;
     touchLastY = touchStartY;
     touchLastTime = performance.now();
+    touchTotalDy = 0;
+    touchDirRecorded = false;
     touchScrollActive = true;
     touchGestureLocked = false;
     touchIgnoreGesture = false;
@@ -311,7 +317,7 @@
     lastTouchY = cy;
 
     if (!touchScrollActive || touchIgnoreGesture || e.touches.length !== 1) return;
-    if (document.querySelector(".is-scrubbing")) {
+    if (activeScrubCount > 0) {
       touchScrollActive = false;
       touchGestureLocked = false;
       return;
@@ -338,15 +344,38 @@
     const now = performance.now();
     const dtMs = Math.max(4, Math.min(80, now - touchLastTime));
     const rawDy = touchLastY - cy;
+    touchTotalDy += rawDy;
+    if (!touchDirRecorded && Math.abs(rawDy) > 1) {
+      const dir = Math.sign(rawDy);
+      if (dir === lastTouchSwipeDir && (now - lastTouchSwipeAt) < 480) {
+        touchStreak = Math.min(4, touchStreak + 1);
+      } else {
+        touchStreak = 1;
+      }
+      lastTouchSwipeDir = dir;
+      touchDirRecorded = true;
+    }
+
     const rawVel = (rawDy / dtMs) * 1000;
-    const maxDragVel = Math.max(4200, vh * 4.8);
     const absVel = Math.abs(rawVel);
-    const softVel = absVel <= 2200
-      ? rawVel
-      : Math.sign(rawVel) * (2200 + (maxDragVel - 2200) * Math.tanh((absVel - 2200) / (maxDragVel - 2200)));
+    const longTravel = Math.abs(touchTotalDy) > Math.max(150, vh * 0.22);
+    const exaggerated = (longTravel && absVel > 1350) || (touchStreak >= 2 && absVel > 1050);
+
+    let softVel;
+    if (exaggerated) {
+      const excess = clamp((absVel - 1050) / 2200, 0, 1);
+      const boost = 1 + excess * 0.7 + (touchStreak >= 2 ? 0.25 : 0);
+      const maxBoostVel = Math.max(6600, vh * 7.5);
+      softVel = maxBoostVel * Math.tanh((rawVel * boost) / maxBoostVel);
+    } else {
+      const maxDragVel = Math.max(4200, vh * 4.8);
+      softVel = absVel <= 2200
+        ? rawVel
+        : Math.sign(rawVel) * (2200 + (maxDragVel - 2200) * Math.tanh((absVel - 2200) / (maxDragVel - 2200)));
+    }
     const dampedDy = (softVel * dtMs) / 1000;
 
-    touchTargetY = clamp(touchTargetY + dampedDy, 0, getScrollMetrics().max);
+    touchTargetY = clamp(touchTargetY + dampedDy, 0, cachedMaxScroll);
     touchVel = touchVel * 0.45 + softVel * 0.55;
     touchLastY = cy;
     touchLastTime = now;
@@ -356,11 +385,17 @@
     isUserTouching = false;
     lastTouchEndAt = performance.now();
     if (touchScrollActive && touchGestureLocked) {
-      const sinceMove = performance.now() - touchLastTime;
+      const now = performance.now();
+      const sinceMove = now - touchLastTime;
+      lastTouchSwipeAt = now;
       if (sinceMove > 90) {
         touchVel = 0;
+        touchInertiaFriction = 2.6;
       } else {
-        const maxFlingVel = Math.max(3400, vh * 4.0);
+        const longTravel = Math.abs(touchTotalDy) > Math.max(150, vh * 0.22);
+        const endExaggerated = (longTravel && Math.abs(touchVel) > 1350) || (touchStreak >= 2 && Math.abs(touchVel) > 1050);
+        const maxFlingVel = endExaggerated ? Math.max(5600, vh * 6.4) : Math.max(3400, vh * 4.0);
+        touchInertiaFriction = endExaggerated ? 2.05 : 2.6;
         touchVel = maxFlingVel * Math.tanh(touchVel / maxFlingVel);
       }
       if (Math.abs(touchVel) > 35 || Math.abs(touchTargetY - touchCurrentY) > 0.5) {
@@ -427,9 +462,15 @@
       return clamp((clientX - rect.left) / rect.width);
     };
 
+    let isLocalScrubbing = false;
     const setScrubbing = (active) => {
-      scrubEl.classList.toggle("is-scrubbing", active);
-      if (onStateChange) onStateChange(active);
+      const next = !!active;
+      if (next !== isLocalScrubbing) {
+        isLocalScrubbing = next;
+        activeScrubCount = Math.max(0, activeScrubCount + (next ? 1 : -1));
+      }
+      scrubEl.classList.toggle("is-scrubbing", next);
+      if (onStateChange) onStateChange(next);
     };
 
     scrubEl.addEventListener("pointerdown", (e) => {
@@ -4917,6 +4958,7 @@
     root.style.setProperty("--vh", `${vh}px`);
     measureEditorial();
     measureSeqs();
+    refreshMaxScroll();
     needsEditorialSync = true;
     if (typeof wakeLoop === "function") wakeLoop();
   }
@@ -4972,11 +5014,10 @@
     const dt = Math.min(0.1, Math.max(0.001, (now - last) / 1000));
     last = now;
     if ((touchGestureLocked || touchInertiaActive) && !reduce) {
-      const { max } = getScrollMetrics();
       if (touchInertiaActive) {
-        touchTargetY = clamp(touchTargetY + touchVel * dt, 0, max);
-        touchVel *= Math.exp(-2.6 * dt);
-        if (touchTargetY <= 0 || touchTargetY >= max) touchVel = 0;
+        touchTargetY = clamp(touchTargetY + touchVel * dt, 0, cachedMaxScroll);
+        touchVel *= Math.exp(-touchInertiaFriction * dt);
+        if (touchTargetY <= 0 || touchTargetY >= cachedMaxScroll) touchVel = 0;
         if (Math.abs(touchVel) < 12) touchVel = 0;
       }
       const followK = touchGestureLocked ? (1 - Math.exp(-38 * dt)) : (1 - Math.exp(-22 * dt));
