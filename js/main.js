@@ -78,10 +78,8 @@
 
   const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
   const finePointer = matchMedia("(hover: hover) and (pointer: fine)").matches;
-  const supportsViewTimeline = typeof CSS !== "undefined"
-    && typeof CSS.supports === "function"
-    && CSS.supports("animation-timeline", "view()")
-    && CSS.supports("timeline-scope", "--a");
+  // Conducción 100% unificada en JS para sincronía exacta de frame entre traslación, clip y telones
+  const supportsViewTimeline = false;
   const body = document.body;
   const root = document.documentElement;
 
@@ -121,11 +119,11 @@
     bundleConcurrency: isSaveData ? 2 : (isConstrainedNet ? 2 : 3),
     decodeConcurrency: isLowMem ? 1 : 2,
     blobBudgetBytes: (isLowMem ? 160 : 320) * 1024 * 1024,
-    bitmapBehind: isLowMem ? 8 : 12,
-    bitmapAhead: isLowMem ? 22 : 36,
-    reelBitmapBehind: isLowMem ? 4 : 6,
-    reelBitmapAhead: isLowMem ? 14 : 24,
-    keyframeStride: isLowMem ? 0 : 18,
+    bitmapBehind: isLowMem ? 5 : 6,
+    bitmapAhead: isLowMem ? 12 : 18,
+    reelBitmapBehind: 3,
+    reelBitmapAhead: 12,
+    keyframeStride: 0,
   };
 
   function pickOptimalSet({ portraitAllowed = true, targetWidthPx = 1920 } = {}) {
@@ -184,6 +182,8 @@
   let scrollFilteredTargetY = 0;
   let scrollInputKind = "wheel"; // "wheel" | "trackpad" | "touch" | "programmatic" | "native"
   let trackpadHintUntil = 0;
+  let lastWheelEventAt = 0;
+  let lastUserScrollInputAt = 0;
   let lastAppliedDomY = -1;
   let actualDomScrollY = 0;
   let isWritingDomScroll = false;
@@ -336,41 +336,41 @@
     refreshMaxScroll();
 
     const now = performance.now();
+    lastUserScrollInputAt = now;
     let rawDelta = e.deltaY;
     if (e.deltaMode === 1) rawDelta *= 36;
     else if (e.deltaMode === 2) rawDelta *= vh * 0.85;
 
-    // Distingue trackpad de precisión vs rueda discreta de mouse con histéresis de 380ms
+    // Distingue trackpad de precisión vs rueda discreta de mouse sin saltos de modo a mitad del gesto
     const absRaw = Math.abs(e.deltaY);
-    const looksLikeTrackpad = e.deltaMode === 0 && (
-      absRaw < 44
-      || !Number.isInteger(e.deltaY)
-      || (absRaw < 110 && absRaw % 10 !== 0 && now < trackpadHintUntil)
-    );
-    if (e.deltaMode === 0 && absRaw < 44 && (absRaw < 25 || absRaw % 10 !== 0)) {
-      trackpadHintUntil = now + 380;
+    const dtWheel = now - lastWheelEventAt;
+    lastWheelEventAt = now;
+    const isExactMouseNotch = (e.deltaMode !== 0)
+      || (e.deltaX === 0 && absRaw >= 96 && (absRaw % 100 === 0 || absRaw % 120 === 0));
+    if (!isExactMouseNotch && (absRaw < 90 || e.deltaX !== 0 || dtWheel < 26)) {
+      trackpadHintUntil = now + 500;
     }
-    const isTrackpad = looksLikeTrackpad || (e.deltaMode === 0 && now < trackpadHintUntil && absRaw < 120);
+    const isTrackpad = !isExactMouseNotch && (now < trackpadHintUntil || absRaw < 90 || !Number.isInteger(e.deltaY));
     scrollInputKind = isTrackpad ? "trackpad" : "wheel";
 
-    if (rawDelta < -1.5) setActiveHybridSuspended(true);
+    if (rawDelta < -0.2) setActiveHybridSuspended(true);
     else if (rawDelta > 1.5) setActiveHybridSuspended(false);
 
-    const baseMult = isTrackpad ? 0.94 : 0.88;
-    const maxSingle = Math.max(180, vh * 0.28);
+    const baseMult = isTrackpad ? 1.0 : 1.0;
+    const maxSingle = Math.max(240, vh * 0.34);
     let delta = Math.sign(rawDelta) * Math.min(Math.abs(rawDelta) * baseMult, maxSingle);
 
     const lead = scrollTargetY - scrollCurrentY;
-    const maxLead = isTrackpad ? Math.max(440, vh * 0.65) : Math.max(500, vh * 0.72);
+    const maxLead = isTrackpad ? Math.max(520, vh * 0.72) : Math.max(580, vh * 0.82);
 
     if (Math.sign(delta) !== Math.sign(lead) && Math.abs(lead) > 1) {
       // Cambio de dirección instantáneo y limpio
       scrollTargetY = clamp(scrollCurrentY + delta, 0, cachedMaxScroll);
-      scrollFilteredTargetY = scrollCurrentY + (scrollFilteredTargetY - scrollCurrentY) * 0.35;
+      scrollFilteredTargetY = scrollCurrentY + (scrollFilteredTargetY - scrollCurrentY) * 0.2;
     } else {
       const sameLead = Math.max(0, Math.sign(delta) * lead);
       const ratio = clamp(sameLead / maxLead, 0, 1);
-      const cushion = ratio < 0.35 ? 1 : Math.max(0.06, 1 - Math.pow((ratio - 0.35) / 0.65, 1.35));
+      const cushion = ratio < 0.58 ? 1 : Math.max(0.08, 1 - Math.pow((ratio - 0.58) / 0.42, 1.35));
       scrollTargetY = clamp(scrollTargetY + delta * cushion, 0, cachedMaxScroll);
       scrollTargetY = clamp(scrollTargetY, Math.max(0, scrollCurrentY - maxLead), Math.min(cachedMaxScroll, scrollCurrentY + maxLead));
     }
@@ -1348,14 +1348,14 @@
       const activeBankMap = new Map();
       for (let i = 0; i < jobs.length; i++) {
         const job = jobs[i];
-        if (job.priority > 1.65) continue;
+        if (job.priority > 0.85) continue;
         const prevJob = activeBankMap.get(job.bank.key);
         if (prevJob && prevJob.priority <= job.priority) continue;
         activeBankMap.set(job.bank.key, job);
 
-        const isNearReel = job.isReel && job.priority > 1.25;
-        const behind = job.isReel ? (job.priority === 0 ? NET_PROFILE.reelBitmapBehind : (isNearReel ? 1 : 2)) : NET_PROFILE.bitmapBehind;
-        const ahead = job.isReel ? (job.priority === 0 ? NET_PROFILE.reelBitmapAhead : (isNearReel ? 4 : 12)) : (job.priority === 0 ? NET_PROFILE.bitmapAhead : 18);
+        const isNear = job.priority > 0.1;
+        const behind = job.isReel ? (isNear ? 1 : NET_PROFILE.reelBitmapBehind) : (isNear ? 2 : NET_PROFILE.bitmapBehind);
+        const ahead = job.isReel ? (isNear ? 4 : NET_PROFILE.reelBitmapAhead) : (isNear ? 8 : NET_PROFILE.bitmapAhead);
         const a = clamp(Math.round(job.anchor), job.start, job.end);
         job.bank.lastAnchor = a;
         job.bank.pruneWindow(a, behind, ahead);
@@ -1370,14 +1370,6 @@
         for (let f = a - 1; f >= winStart; f--) {
           if (job.bank.blobs[f] && !job.bank.bitmaps[f] && !job.bank.decoding.has(f) && !job.bank.queuedDecode.has(f)) {
             enqueueDecode(job.bank, f, false, job.priority);
-          }
-        }
-        if (NET_PROFILE.keyframeStride && !isNearReel) {
-          const stride = NET_PROFILE.keyframeStride;
-          for (let f = 0; f < job.bank.count; f += stride) {
-            if (job.bank.blobs[f] && !job.bank.bitmaps[f] && !job.bank.decoding.has(f) && !job.bank.queuedDecode.has(f)) {
-              enqueueDecode(job.bank, f, false, job.priority + 0.5);
-            }
           }
         }
       }
@@ -1574,6 +1566,7 @@
       if (this.isCinema) {
         this.cinemaFrameWrap = $(".cinema__frame-wrap", el);
         this.cinemaPrelude = $("[data-cinema-prelude]", el);
+        this.cinemaThresholdLine = $(".cinema__threshold-line", el);
       }
 
       if (this.isTrace) {
@@ -2093,7 +2086,7 @@
 
     updateTrace(traceTarget, p, viewportEntry, dt) {
       const st = this.stage.style;
-      const k = reduce ? 1 : (dt ? Math.min(1, 1 - Math.exp(-13 * dt)) : 0.22);
+      const k = reduce ? 1 : (dt ? Math.min(1, 1 - Math.exp(-42 * dt)) : 0.45);
       this.traceCur += (traceTarget - this.traceCur) * k;
       if (Math.abs(traceTarget - this.traceCur) < 0.001) this.traceCur = traceTarget;
       const tp = clamp(this.traceCur, 0, 1);
@@ -2294,7 +2287,7 @@
       const sv = this._stageVars;
 
       if (!this.set && viewportEntry > 0) this.load();
-      if (y + vh < this.top - vh || y > this.top + this.len + vh) {
+      if (y + vh < this.top - vh * 0.25 || y > this.top + this.len + vh * 1.1) {
         if (this.isCinema) {
           const cinemaEndY = this.top + this.len;
           const passed = y >= cinemaEndY;
@@ -2338,7 +2331,7 @@
           }
           if (this.isKinetic) {
             const preShift = supportsViewTimeline ? 0 : -(this.kMaxShift || 0);
-            setCssVar(st, sv, "--kseq-clip", "inset(8% 49.4% 8% 49.4% round 4px)");
+            setCssVar(st, sv, "--kseq-clip", "inset(8% 49.4% 8% 49.4%)");
             setCssVar(st, sv, "--kseq-ty", `${preShift.toFixed(1)}px`);
             setCssVar(st, sv, "--kseq-curtain-y", `${preShift.toFixed(1)}px`);
             setCssVar(st, sv, "--kseq-scale", "0.94");
@@ -2360,23 +2353,23 @@
           } else if (this.isCinema) {
             const isMob = vw <= 900 || (vw / vh < 0.95);
             const preShift = supportsViewTimeline ? 0 : -(this.cinemaMaxShift || 0);
-            const cs = this.el.style;
-            const ev = this._elVars;
-            setCssVar(cs, ev, "--cinema-line", "0");
-            setCssVar(cs, ev, "--cinema-line-op", "0");
-            setCssVar(cs, ev, "--cinema-clip", `inset(48.2% ${isMob ? "8%" : "10%"} 48.2% ${isMob ? "8%" : "10%"} round 3px)`);
-            setCssVar(cs, ev, "--cinema-ty", `${preShift.toFixed(1)}px`);
-            setCssVar(cs, ev, "--cinema-scale", "1.035");
-            setCssVar(cs, ev, "--cinema-beam-op", "0.35");
-            setCssVar(cs, ev, "--cinema-beam-s", "0.35");
+            if (this.cinemaThresholdLine) {
+              this.cinemaThresholdLine.style.setProperty("--cinema-line", "0");
+              this.cinemaThresholdLine.style.setProperty("--cinema-line-op", "0");
+            }
+            setCssVar(st, sv, "--cinema-clip", `inset(48.2% ${isMob ? "8%" : "10%"} 48.2% ${isMob ? "8%" : "10%"})`);
+            setCssVar(st, sv, "--cinema-ty", `${preShift.toFixed(1)}px`);
+            setCssVar(st, sv, "--cinema-scale", "1.035");
+            setCssVar(st, sv, "--cinema-beam-op", "0.35");
+            setCssVar(st, sv, "--cinema-beam-s", "0.35");
             setOpacityCached(this.cinemaPrelude, "0");
-            setCssVar(cs, ev, "--cinema-hud-op", "0");
-            setCssVar(cs, ev, "--cinema-marks-op", "0");
-            setCssVar(cs, ev, "--cinema-ambient", "0");
-            setCssVar(cs, ev, "--cinema-border", "0.08");
-            setCssVar(cs, ev, "--cinema-shadow", "0.4");
-            setCssVar(cs, ev, "--cinema-blackout", "0");
-            setCssVar(cs, ev, "--cinema-frame-op", "1");
+            setCssVar(st, sv, "--cinema-hud-op", "0");
+            setCssVar(st, sv, "--cinema-marks-op", "0");
+            setCssVar(st, sv, "--cinema-ambient", "0");
+            setCssVar(st, sv, "--cinema-border", "0.08");
+            setCssVar(st, sv, "--cinema-shadow", "0.4");
+            setCssVar(st, sv, "--cinema-blackout", "0");
+            setCssVar(st, sv, "--cinema-frame-op", "1");
             if (this.outroCard) {
               setCssVar(st, sv, "--outro-card-op", "0");
               setCssVar(st, sv, "--outro-card-vis", "hidden");
@@ -2444,21 +2437,21 @@
             setVisCached(this.kWingR, "hidden");
             setOpacityCached(this.kWingR, "0");
           } else if (this.isCinema) {
-            const cs = this.el.style;
-            const ev = this._elVars;
-            setCssVar(cs, ev, "--cinema-line", "1");
-            setCssVar(cs, ev, "--cinema-line-op", "0");
-            setCssVar(cs, ev, "--cinema-clip", "none");
-            setCssVar(cs, ev, "--cinema-scale", "0.982");
-            setCssVar(cs, ev, "--cinema-beam-op", "0");
+            if (this.cinemaThresholdLine) {
+              this.cinemaThresholdLine.style.setProperty("--cinema-line", "1");
+              this.cinemaThresholdLine.style.setProperty("--cinema-line-op", "0");
+            }
+            setCssVar(st, sv, "--cinema-clip", "none");
+            setCssVar(st, sv, "--cinema-scale", "0.982");
+            setCssVar(st, sv, "--cinema-beam-op", "0");
             setOpacityCached(this.cinemaPrelude, "0");
-            setCssVar(cs, ev, "--cinema-hud-op", "0");
-            setCssVar(cs, ev, "--cinema-marks-op", "0");
-            setCssVar(cs, ev, "--cinema-ambient", "0");
-            setCssVar(cs, ev, "--cinema-border", "0");
-            setCssVar(cs, ev, "--cinema-shadow", "0");
-            setCssVar(cs, ev, "--cinema-blackout", "1");
-            setCssVar(cs, ev, "--cinema-frame-op", "0");
+            setCssVar(st, sv, "--cinema-hud-op", "0");
+            setCssVar(st, sv, "--cinema-marks-op", "0");
+            setCssVar(st, sv, "--cinema-ambient", "0");
+            setCssVar(st, sv, "--cinema-border", "0");
+            setCssVar(st, sv, "--cinema-shadow", "0");
+            setCssVar(st, sv, "--cinema-blackout", "1");
+            setCssVar(st, sv, "--cinema-frame-op", "0");
             if (!this.lastCinemaPassed) {
               this.lastCinemaPassed = true;
               this.el.classList.add("is-cinema-passed");
@@ -2546,7 +2539,7 @@
 
       const targetF = prog * (n - 1);
       this.targetF = targetF;
-      const k = reduce ? 1 : (this.isHybrid ? (1 - Math.exp(-26 * dt)) : (1 - Math.exp(-14 * dt)));
+      const k = reduce ? 1 : (this.isHybrid ? (1 - Math.exp(-44 * dt)) : (1 - Math.exp(-24 * dt)));
       this.cur += (targetF - this.cur) * k;
       if (Math.abs(targetF - this.cur) < 0.002) this.cur = targetF;
 
@@ -2612,7 +2605,7 @@
         } else {
           const cx = ((1 - openT) * 49.4).toFixed(2);
           const cy = ((1 - openT) * 8).toFixed(2);
-          setCssVar(st, sv, "--kseq-clip", `inset(${cy}% ${cx}% ${cy}% ${cx}% round 4px)`);
+          setCssVar(st, sv, "--kseq-clip", `inset(${cy}% ${cx}% ${cy}% ${cx}%)`);
         }
 
         const wakeT = smooth(range(viewportEntry, 0.06, 0.72));
@@ -2688,8 +2681,6 @@
       }
 
       if (this.isCinema) {
-        const cs = this.el.style;
-        const ev = this._elVars;
         const isMob = vw <= 900 || (vw / vh < 0.95);
         const cinemaEndY = this.top + this.len;
         const passed = y >= cinemaEndY;
@@ -2703,8 +2694,10 @@
 
         const lineT = reduce ? 1 : smooth(range(viewportEntry, 0.08, 0.72));
         const lineFade = reduce ? 0 : smooth(range(cinemaOpenProg, 0.56, 0.94));
-        setCssVar(cs, ev, "--cinema-line", lineT.toFixed(3));
-        setCssVar(cs, ev, "--cinema-line-op", (lineT * (1 - lineFade)).toFixed(3));
+        if (this.cinemaThresholdLine) {
+          this.cinemaThresholdLine.style.setProperty("--cinema-line", lineT.toFixed(3));
+          this.cinemaThresholdLine.style.setProperty("--cinema-line-op", (lineT * (1 - lineFade)).toFixed(3));
+        }
 
         const cMaxShift = this.cinemaMaxShift ?? Math.round(vh * (isMob ? 0.30 : 0.20));
         let entryTy = 0;
@@ -2714,20 +2707,20 @@
             const settleT = clamp((y - (this.top - settleSpan)) / settleSpan, 0, 1);
             entryTy = -cMaxShift * (1 - settleT * settleT);
           }
-          setCssVar(cs, ev, "--cinema-ty", `${entryTy.toFixed(1)}px`);
+          setCssVar(st, sv, "--cinema-ty", `${entryTy.toFixed(1)}px`);
         }
 
         if (openT >= 0.999) {
-          setCssVar(cs, ev, "--cinema-clip", "none");
+          setCssVar(st, sv, "--cinema-clip", "none");
         } else {
           const cx = ((1 - openT) * (isMob ? 8 : 10)).toFixed(2);
           const cy = ((1 - openT) * 48.2).toFixed(2);
-          setCssVar(cs, ev, "--cinema-clip", `inset(${cy}% ${cx}% ${cy}% ${cx}% round 3px)`);
+          setCssVar(st, sv, "--cinema-clip", `inset(${cy}% ${cx}% ${cy}% ${cx}%)`);
         }
 
         const beamOp = reduce ? 0 : Math.sin(clamp(openT, 0, 1) * Math.PI) * 0.92 * (1 - openT * 0.75);
-        setCssVar(cs, ev, "--cinema-beam-op", beamOp.toFixed(3));
-        setCssVar(cs, ev, "--cinema-beam-s", (0.35 + openT * 0.65).toFixed(3));
+        setCssVar(st, sv, "--cinema-beam-op", beamOp.toFixed(3));
+        setCssVar(st, sv, "--cinema-beam-s", (0.35 + openT * 0.65).toFixed(3));
 
         const preludeIn = reduce ? 0 : smooth(range(viewportEntry, 0.04, 0.38));
         const preludeOut = reduce ? 1 : smooth(range(cinemaOpenProg, 0.42, 0.84));
@@ -2748,24 +2741,24 @@
         this.setVisualFilter(0, (1 - wakeT) * 0.28);
         const openScale = reduce ? 1 : (1 + (1 - openT) * 0.035);
         const endScale = reduce ? 1 : (1 - outroCardOut * 0.018);
-        setCssVar(cs, ev, "--cinema-scale", (openScale * endScale).toFixed(4));
+        setCssVar(st, sv, "--cinema-scale", (openScale * endScale).toFixed(4));
 
         const hudIn = reduce ? 1 : smooth(range(cinemaOpenProg, 0.60, 0.98));
         const hudOp = hudIn * (1 - cinemaDarken);
-        setCssVar(cs, ev, "--cinema-hud-op", hudOp.toFixed(3));
-        setCssVar(cs, ev, "--cinema-hud-top-y", `${((1 - hudOp) * -8).toFixed(1)}px`);
-        setCssVar(cs, ev, "--cinema-hud-bot-y", `${((1 - hudOp) * 8).toFixed(1)}px`);
+        setCssVar(st, sv, "--cinema-hud-op", hudOp.toFixed(3));
+        setCssVar(st, sv, "--cinema-hud-top-y", `${((1 - hudOp) * -8).toFixed(1)}px`);
+        setCssVar(st, sv, "--cinema-hud-bot-y", `${((1 - hudOp) * 8).toFixed(1)}px`);
 
         const marksOp = openT * frameKeep * (0.85 - cinemaDarken * 0.35);
         const ambientOp = openT * (1 - cinemaDarken) * 0.58;
-        setCssVar(cs, ev, "--cinema-marks-op", marksOp.toFixed(3));
-        setCssVar(cs, ev, "--cinema-ambient", ambientOp.toFixed(3));
-        setCssVar(cs, ev, "--cinema-amb-s", (0.96 + openT * 0.04).toFixed(3));
-        setCssVar(cs, ev, "--cinema-border", (openT * frameKeep * (0.14 + cinemaDarken * 0.04)).toFixed(3));
-        setCssVar(cs, ev, "--cinema-shadow", (openT * (1 - cinemaDarken)).toFixed(3));
-        setCssVar(cs, ev, "--cinema-veil", (0.22 + cinemaDarken * 0.25).toFixed(3));
-        setCssVar(cs, ev, "--cinema-blackout", blackoutT.toFixed(3));
-        setCssVar(cs, ev, "--cinema-frame-op", frameKeep.toFixed(3));
+        setCssVar(st, sv, "--cinema-marks-op", marksOp.toFixed(3));
+        setCssVar(st, sv, "--cinema-ambient", ambientOp.toFixed(3));
+        setCssVar(st, sv, "--cinema-amb-s", (0.96 + openT * 0.04).toFixed(3));
+        setCssVar(st, sv, "--cinema-border", (openT * frameKeep * (0.14 + cinemaDarken * 0.04)).toFixed(3));
+        setCssVar(st, sv, "--cinema-shadow", (openT * (1 - cinemaDarken)).toFixed(3));
+        setCssVar(st, sv, "--cinema-veil", (0.22 + cinemaDarken * 0.25).toFixed(3));
+        setCssVar(st, sv, "--cinema-blackout", blackoutT.toFixed(3));
+        setCssVar(st, sv, "--cinema-frame-op", frameKeep.toFixed(3));
 
         if (this.outroCard) {
           const outroCardT = outroCardIn * (1 - outroCardOut);
@@ -2917,6 +2910,9 @@
       this.traceConsole = $(".trace__console", this.traceOverlay);
 
       this.repEl = $("#repertorio");
+      this.repGlow = $(".repertorio__glow", this.repEl);
+      this.repHead = $("[data-rep-head]", this.repEl);
+      this.repIntro = $("[data-rep-intro]", this.repEl);
       this.repGrid = $(".repertorio__grid", this.repEl);
       this.repFoot = $("[data-rep-foot]", this.repEl);
       this.leadCard = $("[data-rep-lead]", this.repEl);
@@ -2933,6 +2929,11 @@
       }));
       this.repFootRelTop = 600;
       this._repVars = {};
+      this._glowVars = {};
+      this._headVars = {};
+      this._introVars = {};
+      this._leadVars = {};
+      this._footVars = {};
       this.repVarsMode = "";
 
       this.portalEl = $("[data-tr-portal]");
@@ -3203,8 +3204,8 @@
         this.traceDirty = true;
       }
       if (this.portalCanvas && (!this.portalCanvas.width || !this.portalCanvas.height)) {
-        this.portalCanvas.width = 1024;
-        this.portalCanvas.height = 896;
+        this.portalCanvas.width = 960;
+        this.portalCanvas.height = 840;
         this.portalDirty = true;
       }
 
@@ -3331,11 +3332,12 @@
       if (!this.leadPosterDecoded) {
         this.leadPosterDecoded = true;
         const posters = this.repEl ? $$(".rep-card__poster", this.repEl) : (this.leadPosterImg ? [this.leadPosterImg] : []);
-        for (let i = 0; i < posters.length; i++) {
-          const img = posters[i];
+        posters.forEach((img, idx) => {
           if (img.loading === "lazy") img.loading = "eager";
-          if (typeof img.decode === "function") img.decode().catch(() => {});
-        }
+          if (typeof img.decode === "function") {
+            setTimeout(() => { img.decode().catch(() => {}); }, idx * 90);
+          }
+        });
       }
     }
 
@@ -3385,7 +3387,7 @@
       if (!iw || !ih) return;
 
       const c = this.portalCanvas;
-      const wantW = Math.min((this.isPortraitLayout || NET_PROFILE.isLowMem) ? 960 : 1280, iw);
+      const wantW = Math.min(960, iw);
       const wantH = Math.round((wantW * ih) / iw);
       this.portalCanvasRatio = wantW / Math.max(1, wantH);
       if (c.width !== wantW || c.height !== wantH) {
@@ -3501,7 +3503,7 @@
       const overlapEndP = this.overlapEndP ?? 0.078;
       const preEndP = this.preEndP || (overlapEndP + 0.032);
       const preRatio = clamp(preEndP / Math.max(0.001, this.planEndP || 0.42), 0.08, 0.38);
-      const k = reduce ? 1 : (dt ? Math.min(1, 1 - Math.exp(-13 * dt)) : 0.22);
+      const k = reduce ? 1 : (dt ? Math.min(1, 1 - Math.exp(-42 * dt)) : 0.45);
       this.traceUnifiedCur += (unifiedTarget - this.traceUnifiedCur) * k;
       if (Math.abs(unifiedTarget - this.traceUnifiedCur) < 0.001) this.traceUnifiedCur = unifiedTarget;
       const utp = clamp(this.traceUnifiedCur, 0, 1);
@@ -3760,10 +3762,10 @@
       setCssVar(ov, ovc, "--trace-ripple-op", rippleOp.toFixed(3));
       setCssVar(ov, ovc, "--trace-ripple-s", (0.82 + rippleIn * 0.36 + rippleExit * 1.25).toFixed(3));
 
+      const metersNum = Math.round(tp * 64.8);
       const meters = (tp * 64.8).toFixed(1);
       const altM = tp < 0.22 ? (1.85 - (tp / 0.22) * 0.15) : (tp < 0.78 ? 1.70 : (1.70 - ((tp - 0.78) / 0.22) * 0.25));
-      const droneTxt = `${meters}m · +${altM.toFixed(2)}m`;
-      setTextCached(this.isPortraitSvg ? this.traceDroneTxtV : this.traceDroneTxt, tc, "dTxt", droneTxt);
+      setTextCached(this.isPortraitSvg ? this.traceDroneTxtV : this.traceDroneTxt, tc, "dTxt", `${metersNum}m · +${altM.toFixed(1)}m`);
       setTextCached(this.traceDistEl, tc, "dist", `${meters} m`);
       setTextCached(this.traceAltEl, tc, "alt", `+${altM.toFixed(2)} m`);
       setTextCached(this.traceYawEl, tc, "yaw", `${pad(yawReading, 3)}° E`);
@@ -3827,19 +3829,29 @@
       const rs = this.repEl.style;
       const rc = this._repVars;
       setCssVar(rs, rc, "--rep-sep-line", v);
-      setCssVar(rs, rc, "--rep-glow-op", v);
-      setCssVar(rs, rc, "--rep-glow-s", mode === "full" ? "1.000" : "0.880");
-      setCssVar(rs, rc, "--rep-head-line", v);
-      setCssVar(rs, rc, "--rep-head-p", v);
-      setCssVar(rs, rc, "--rep-title-p", v);
-      setCssVar(rs, rc, "--rep-title2-p", v);
-      setCssVar(rs, rc, "--rep-desc-p", v);
-      setCssVar(rs, rc, "--rep-rule-p", v);
-      setCssVar(rs, rc, "--rep-lead-frame", v);
-      setCssVar(rs, rc, "--rep-lead-info", v);
-      setCssVar(rs, rc, "--rep-lead-hud", v);
-      setCssVar(rs, rc, "--rep-dock-pulse", "0");
-      setCssVar(rs, rc, "--rep-foot-p", v);
+      if (this.repGlow) {
+        setCssVar(this.repGlow.style, this._glowVars, "--rep-glow-op", v);
+        setCssVar(this.repGlow.style, this._glowVars, "--rep-glow-s", mode === "full" ? "1.000" : "0.880");
+      }
+      if (this.repHead) {
+        setCssVar(this.repHead.style, this._headVars, "--rep-head-line", v);
+        setCssVar(this.repHead.style, this._headVars, "--rep-head-p", v);
+      }
+      if (this.repIntro) {
+        setCssVar(this.repIntro.style, this._introVars, "--rep-title-p", v);
+        setCssVar(this.repIntro.style, this._introVars, "--rep-title2-p", v);
+        setCssVar(this.repIntro.style, this._introVars, "--rep-desc-p", v);
+        setCssVar(this.repIntro.style, this._introVars, "--rep-rule-p", v);
+      }
+      if (this.leadCard) {
+        setCssVar(this.leadCard.style, this._leadVars, "--rep-lead-frame", v);
+        setCssVar(this.leadCard.style, this._leadVars, "--rep-lead-info", v);
+        setCssVar(this.leadCard.style, this._leadVars, "--rep-lead-hud", v);
+        setCssVar(this.leadCard.style, this._leadVars, "--rep-dock-pulse", "0");
+      }
+      if (this.repFoot) {
+        setCssVar(this.repFoot.style, this._footVars, "--rep-foot-p", v);
+      }
       const isFull = mode === "full";
       for (let i = 0; i < this.repCardMeta.length; i++) {
         const m = this.repCardMeta[i];
@@ -3875,19 +3887,28 @@
       const leadHud = smooth(range(u, 0.76, 0.985));
       const dockPulse = Math.sin(smooth(range(u, 0.82, 1.0)) * Math.PI);
 
-      setCssVar(rs, rc, "--rep-sep-line", sepLine.toFixed(3));
-      setCssVar(rs, rc, "--rep-glow-op", glowOp.toFixed(3));
-      setCssVar(rs, rc, "--rep-glow-s", glowS.toFixed(3));
-      setCssVar(rs, rc, "--rep-head-line", headLine.toFixed(3));
-      setCssVar(rs, rc, "--rep-head-p", headP.toFixed(3));
-      setCssVar(rs, rc, "--rep-title-p", titleP.toFixed(3));
-      setCssVar(rs, rc, "--rep-title2-p", title2P.toFixed(3));
-      setCssVar(rs, rc, "--rep-desc-p", descP.toFixed(3));
-      setCssVar(rs, rc, "--rep-rule-p", ruleP.toFixed(3));
-      setCssVar(rs, rc, "--rep-lead-frame", leadFrame.toFixed(3));
-      setCssVar(rs, rc, "--rep-lead-info", leadInfo.toFixed(3));
-      setCssVar(rs, rc, "--rep-lead-hud", leadHud.toFixed(3));
-      setCssVar(rs, rc, "--rep-dock-pulse", dockPulse.toFixed(3));
+      // Cuantiza sepLine en pasos suaves para no recalcular todo #repertorio en el resto del scroll
+      setCssVar(rs, rc, "--rep-sep-line", (Math.round(sepLine * 40) / 40).toFixed(3));
+      if (this.repGlow) {
+        setCssVar(this.repGlow.style, this._glowVars, "--rep-glow-op", glowOp.toFixed(3));
+        setCssVar(this.repGlow.style, this._glowVars, "--rep-glow-s", glowS.toFixed(3));
+      }
+      if (this.repHead) {
+        setCssVar(this.repHead.style, this._headVars, "--rep-head-line", headLine.toFixed(3));
+        setCssVar(this.repHead.style, this._headVars, "--rep-head-p", headP.toFixed(3));
+      }
+      if (this.repIntro) {
+        setCssVar(this.repIntro.style, this._introVars, "--rep-title-p", titleP.toFixed(3));
+        setCssVar(this.repIntro.style, this._introVars, "--rep-title2-p", title2P.toFixed(3));
+        setCssVar(this.repIntro.style, this._introVars, "--rep-desc-p", descP.toFixed(3));
+        setCssVar(this.repIntro.style, this._introVars, "--rep-rule-p", ruleP.toFixed(3));
+      }
+      if (this.leadCard) {
+        setCssVar(this.leadCard.style, this._leadVars, "--rep-lead-frame", leadFrame.toFixed(3));
+        setCssVar(this.leadCard.style, this._leadVars, "--rep-lead-info", leadInfo.toFixed(3));
+        setCssVar(this.leadCard.style, this._leadVars, "--rep-lead-hud", leadHud.toFixed(3));
+        setCssVar(this.leadCard.style, this._leadVars, "--rep-dock-pulse", dockPulse.toFixed(3));
+      }
 
       const offsets = vw > 1120
         ? [0.00, 0.11, 0.08, 0.18, 0.27]
@@ -3917,7 +3938,9 @@
       const footTopOnScreen = this.repTop + this.repFootRelTop - y;
       const footVis = smooth(clamp((vh - footTopOnScreen) / Math.max(70, vh * 0.20), 0, 1));
       const footP = Math.min(smooth(range(u, 0.62, 1.0)), footVis);
-      setCssVar(rs, rc, "--rep-foot-p", footP.toFixed(3));
+      if (this.repFoot) {
+        setCssVar(this.repFoot.style, this._footVars, "--rep-foot-p", footP.toFixed(3));
+      }
     }
 
     hidePortal() {
@@ -4169,7 +4192,7 @@
         }
         const targetTraceF = traceVideoProg * (this.count - 1);
         this.targetTraceF = targetTraceF;
-        const tk = reduce ? 1 : (1 - Math.exp(-26 * dtSec));
+        const tk = reduce ? 1 : (1 - Math.exp(-44 * dtSec));
         this.traceFrameCur += (targetTraceF - this.traceFrameCur) * tk;
         if (Math.abs(targetTraceF - this.traceFrameCur) < 0.002) this.traceFrameCur = targetTraceF;
 
@@ -4350,18 +4373,17 @@
       const airLift = -vh * (this.isPortraitLayout ? 0.055 : 0.042) * Math.sin(t * Math.PI);
       const curCy = (vh * 0.5) * (1 - dockBlend) + cardScreenCy * dockBlend + airLift;
 
-      // Usar curW x curH directamente evita el doble recorte 8:7 -> 16:9 -> vertical de object-fit: cover
-      const frameW = curW;
-      const frameH = curH;
-      const scaleX = 1;
-      const scaleY = 1;
-      const curX = curCx - frameW * 0.5;
-      const curY = curCy - frameH * 0.5;
+      // Escala pura GPU sobre ancho/alto fijo (0 reflow/layout por frame) + contra-escala isotrópica en el video
+      const frameW = Math.max(1, targetW);
+      const frameH = Math.max(1, targetH);
+      const scaleX = curW / frameW;
+      const scaleY = curH / frameH;
+      const curX = curCx - curW * 0.5;
+      const curY = curCy - curH * 0.5;
 
       const midRound = smooth(range(u, 0.08, 0.40));
       const botFlatten = smooth(range(u, 0.62, 0.96));
-      const rTop = Math.round(midRound * 9.5 * 2) / 2;
-      const rBot = Math.round(midRound * (1 - botFlatten) * 9.5 * 2) / 2;
+      const rTop = Math.round(midRound * (1 - botFlatten * 0.45) * 9.5 * 2) / 2;
 
       const borderOp = smooth(range(u, 0.08, 0.36)) * (0.28 - smooth(range(u, 0.68, 0.96)) * 0.18);
       const auraOp = smooth(range(u, 0.08, 0.44)) * (1 - smooth(range(u, 0.64, 0.98)));
@@ -4371,8 +4393,9 @@
       const sheenX = -110 + smooth(sheenT) * 220;
 
       const imgScale = 1.035 - smooth(range(u, 0.0, 0.95)) * 0.035 + (1 - wakeOp) * 0.015;
-      const imgScaleX = imgScale;
-      const imgScaleY = imgScale;
+      const sMax = Math.max(scaleX, scaleY);
+      const imgScaleX = (sMax / Math.max(0.001, scaleX)) * imgScale;
+      const imgScaleY = (sMax / Math.max(0.001, scaleY)) * imgScale;
 
       const ps = this.portalEl.style;
       const pc = this._portalVars;
@@ -4384,14 +4407,11 @@
       setCssVar(ps, pc, "--tp-op", tpOp.toFixed(3));
       setCssVar(fs, fc, "--tp-x", `${curX.toFixed(2)}px`);
       setCssVar(fs, fc, "--tp-y", `${curY.toFixed(2)}px`);
-      setCssVar(fs, fc, "--tp-w", `${frameW.toFixed(2)}px`);
-      setCssVar(fs, fc, "--tp-h", `${frameH.toFixed(2)}px`);
+      setCssVar(fs, fc, "--tp-w", `${frameW.toFixed(1)}px`);
+      setCssVar(fs, fc, "--tp-h", `${frameH.toFixed(1)}px`);
       setCssVar(fs, fc, "--tp-sx", scaleX.toFixed(4));
       setCssVar(fs, fc, "--tp-sy", scaleY.toFixed(4));
-      setCssVar(fs, fc, "--tp-tl", `${rTop.toFixed(1)}px`);
-      setCssVar(fs, fc, "--tp-tr", `${rTop.toFixed(1)}px`);
-      setCssVar(fs, fc, "--tp-br", `${rBot.toFixed(1)}px`);
-      setCssVar(fs, fc, "--tp-bl", `${rBot.toFixed(1)}px`);
+      setCssVar(fs, fc, "--tp-r", `${rTop.toFixed(1)}px`);
       setCssVar(fs, fc, "--tp-border", borderOp.toFixed(3));
       setCssVar(fs, fc, "--tp-veil", tpVeil.toFixed(3));
       setCssVar(fs, fc, "--tp-card-shade", cardShadeOp.toFixed(3));
@@ -4527,7 +4547,9 @@
           const { bank, startIdx } = backgroundItems[i];
           if (bank.bundleDone || bank.bundleActive || bank.bundleFailed) continue;
           const ok = await AssetScheduler.loadBundleForBank(bank, { priority: "auto" });
-          if (ok) queueInitialDecodes(bank, startIdx);
+          if (ok && bank.blobs[startIdx] && !bank.bitmaps[startIdx]) {
+            AssetScheduler.enqueueDecode(bank, startIdx, false, 1.5);
+          }
         }
       }
       for (let w = 0; w < bgWorkers; w++) runBgWorker();
@@ -4994,11 +5016,14 @@
   }));
 
   const estudioSec = $("#estudio");
+  const estudioAxis = estudioSec ? $(".paper__draft-axis", estudioSec) : null;
+  const solarArc = estudioSec ? $("[data-solar-arc]", estudioSec) : null;
   const solarSun = $("[data-solar-sun]");
   const solarDeg = $("[data-solar-deg]");
   const solarHour = $("[data-solar-hour]");
   const principlesFill = $("[data-principles-fill]");
   const principleCards = $$("[data-principle]");
+  const principlePaths = principleCards.map((c) => $(".principle__path", c));
 
   const footSec = $(".foot");
   const footMark = $("[data-foot-mark]");
@@ -5148,7 +5173,7 @@
             scrollTargetY = scrollCurrentY;
             scrollFilteredTargetY = scrollCurrentY;
             touchVel *= decay;
-            if (scrollCurrentY <= 0 || scrollCurrentY >= cachedMaxScroll || Math.abs(touchVel) < 4) {
+            if (scrollCurrentY <= 0 || scrollCurrentY >= cachedMaxScroll || Math.abs(touchVel) < 10) {
               touchVel = 0;
               touchInertiaActive = false;
             }
@@ -5157,47 +5182,27 @@
 
         if (!touchInertiaActive) {
           const isTrackpad = scrollInputKind === "trackpad";
-          const filterRate = isTrackpad ? 48 : 32;
-          const followRate = isTrackpad ? 20 : 9.5;
-          const kFilter = 1 - Math.exp(-filterRate * dt);
+          const filterRate = isTrackpad ? 120 : 62;
+          const followRate = isTrackpad ? 46 : 16.5;
+          const kFilter = isTrackpad ? 1 : (1 - Math.exp(-filterRate * dt));
           const kFollow = 1 - Math.exp(-followRate * dt);
 
-          if (hybridSpec && !isUserTouching && !isScrollbarDragging) {
+          const userSettled = Math.abs(scrollTargetY - scrollCurrentY) <= 1.2 && (now - lastUserScrollInputAt) > 130;
+          if (hybridSpec && userSettled && !isUserTouching && !isScrollbarDragging) {
             hybridOwnerFrame = hybridFrameId;
             const autoDy = hybridSpec.autoSpeed * dtSec;
-            const hasUserLead = scrollTargetY > scrollCurrentY + 0.5;
-            const hasReverseLead = scrollTargetY < scrollCurrentY - 1.5;
-
-            if (!hasReverseLead) {
-              if (!hasUserLead) {
-                const nextAuto = Math.min(hybridSpec.endY, scrollCurrentY + autoDy);
-                if (nextAuto > scrollCurrentY + 0.0005) hybridMoved = true;
-                scrollCurrentY = nextAuto;
-                scrollTargetY = Math.max(scrollTargetY, scrollCurrentY);
-                scrollFilteredTargetY = Math.max(scrollFilteredTargetY, scrollCurrentY);
-              } else {
-                if (scrollTargetY < hybridSpec.endY) {
-                  const shift = Math.min(autoDy, hybridSpec.endY - scrollTargetY);
-                  scrollTargetY += shift;
-                  scrollFilteredTargetY += shift;
-                }
-                scrollFilteredTargetY += (scrollTargetY - scrollFilteredTargetY) * kFilter;
-                scrollCurrentY += (scrollFilteredTargetY - scrollCurrentY) * kFollow;
-                const nextFloor = Math.min(hybridSpec.endY, scrollCurrentY + autoDy * 0.25);
-                if (nextFloor > scrollCurrentY) scrollCurrentY = nextFloor;
-                hybridMoved = true;
-              }
-            } else {
-              scrollFilteredTargetY += (scrollTargetY - scrollFilteredTargetY) * kFilter;
-              scrollCurrentY += (scrollFilteredTargetY - scrollCurrentY) * kFollow;
-            }
+            const nextAuto = Math.min(hybridSpec.endY, scrollCurrentY + autoDy);
+            if (nextAuto > scrollCurrentY + 0.0005) hybridMoved = true;
+            scrollCurrentY = nextAuto;
+            scrollTargetY = scrollCurrentY;
+            scrollFilteredTargetY = scrollCurrentY;
           } else {
-            if (Math.abs(scrollTargetY - scrollFilteredTargetY) > 0.015) {
-              scrollFilteredTargetY += (scrollTargetY - scrollFilteredTargetY) * kFilter;
-            } else {
+            if (isTrackpad || Math.abs(scrollTargetY - scrollFilteredTargetY) <= 0.15) {
               scrollFilteredTargetY = scrollTargetY;
+            } else {
+              scrollFilteredTargetY += (scrollTargetY - scrollFilteredTargetY) * kFilter;
             }
-            if (Math.abs(scrollFilteredTargetY - scrollCurrentY) > 0.015) {
+            if (Math.abs(scrollFilteredTargetY - scrollCurrentY) > 0.25) {
               scrollCurrentY += (scrollFilteredTargetY - scrollCurrentY) * kFollow;
             } else {
               scrollCurrentY = scrollFilteredTargetY;
@@ -5287,17 +5292,17 @@
         if (erBottom > -80 && erTop < vh + 80) {
           const estP = clamp((vh * 0.85 - erTop) / Math.max(1, estudioHeight + vh * 0.25));
           const axisP = clamp((vh * 0.78 - erTop) / Math.max(1, estudioHeight * 0.88));
-          const axisStr = axisP.toFixed(3);
+          const axisTr = `scaleY(${axisP.toFixed(3)})`;
+          if (estudioAxis && estudioAxis._tr !== axisTr) { estudioAxis._tr = axisTr; estudioAxis.style.transform = axisTr; }
           const dashStr = (1 - estP).toFixed(3);
-          if (estudioSec._axis !== axisStr) { estudioSec._axis = axisStr; estudioSec.style.setProperty("--estudio-axis", axisStr); }
-          if (estudioSec._sdash !== dashStr) { estudioSec._sdash = dashStr; estudioSec.style.setProperty("--solar-dash", dashStr); }
+          if (solarArc && solarArc._dash !== dashStr) { solarArc._dash = dashStr; solarArc.style.strokeDashoffset = dashStr; }
 
           if (solarSun) {
             const theta = Math.PI * (1 - estP);
-            const sx = (70 + 58 * Math.cos(theta)).toFixed(1);
-            const sy = (64 - 58 * Math.sin(theta)).toFixed(1);
-            if (solarSun._sx !== sx) { solarSun._sx = sx; solarSun.setAttribute("cx", sx); }
-            if (solarSun._sy !== sy) { solarSun._sy = sy; solarSun.setAttribute("cy", sy); }
+            const dx = (70 + 58 * Math.cos(theta) - 12).toFixed(1);
+            const dy = (64 - 58 * Math.sin(theta) - 64).toFixed(1);
+            const sunTr = `translate3d(${dx}px, ${dy}px, 0)`;
+            if (solarSun._tr !== sunTr) { solarSun._tr = sunTr; solarSun.style.transform = sunTr; }
           }
           setTextCached(solarDeg, edTxtCache, "sDeg", `${Math.round(12 + Math.sin(estP * Math.PI) * 56)}°`);
           if (solarHour) {
@@ -5310,19 +5315,21 @@
             if (principlesFill._tr !== prStr) { principlesFill._tr = prStr; principlesFill.style.transform = prStr; }
           }
           let litMask = 0;
-          principleCards.forEach((card, idx) => {
+          for (let idx = 0; idx < principleCards.length; idx++) {
+            const card = principleCards[idx];
             const crTop = (card._docTop || 0) - y;
             const crH = card._height || 200;
             const cp = clamp((vh * 0.86 - crTop) / Math.max(1, crH * 1.15));
+            const pPath = principlePaths[idx];
             const pdStr = (120 * (1 - cp)).toFixed(1);
-            if (card._pd !== pdStr) { card._pd = pdStr; card.style.setProperty("--path-dash", pdStr); }
+            if (pPath && pPath._pd !== pdStr) { pPath._pd = pdStr; pPath.style.strokeDashoffset = pdStr; }
             if (cp > 0.35) litMask |= (1 << idx);
             if (!reduce) {
               const rel = (crTop + crH * 0.5 - vh * 0.5) / vh;
-              const pyStr = `${(rel * (6 + (idx - 1) * 5)).toFixed(2)}px`;
-              if (card._py !== pyStr) { card._py = pyStr; card.style.setProperty("--prin-y", pyStr); }
+              const pyTr = `translate3d(0, ${(rel * (6 + (idx - 1) * 5)).toFixed(2)}px, 0)`;
+              if (card._py !== pyTr) { card._py = pyTr; card.style.transform = pyTr; }
             }
-          });
+          }
           if (litMask !== lastEstLitMask) {
             lastEstLitMask = litMask;
             principleCards.forEach((card, idx) => card.classList.toggle("is-lit", (litMask & (1 << idx)) !== 0));
@@ -5335,10 +5342,8 @@
         const frBottom = frTop + footHeight;
         if (frBottom > -60 && frTop < vh + 60) {
           const fp = clamp((vh - frTop) / Math.max(1, footHeight + vh * 0.35));
-          const fyStr = `${((1 - fp) * 16).toFixed(2)}px`;
-          const fsStr = `${(15 + fp * 75).toFixed(1)}%`;
-          if (footMark._fy !== fyStr) { footMark._fy = fyStr; footMark.style.setProperty("--foot-y", fyStr); }
-          if (footMark._fs !== fsStr) { footMark._fs = fsStr; footMark.style.setProperty("--foot-shine", fsStr); }
+          const fyTr = `translate3d(0, ${((1 - fp) * 16).toFixed(2)}px, 0)`;
+          if (footMark._fy !== fyTr) { footMark._fy = fyTr; footMark.style.transform = fyTr; }
         }
       }
 
@@ -5349,14 +5354,15 @@
         const start = vh * 0.85;
         const end = vh * 0.45 - b.height * 0.3;
         const p = Math.pow(clamp((start - rTop) / Math.max(1, start - end)), 1.25);
-        if (Math.abs(p - b.lastP) < 0.002) return;
+        if (Math.abs(p - b.lastP) < 0.008) return;
         b.lastP = p;
         const head = p * (b.words.length + 1.4);
         b.words.forEach((w, i) => {
-          const op = (0.35 + clamp((head - i) / 1.4) * 0.65).toFixed(3);
+          const rawOp = 0.35 + clamp((head - i) / 1.4) * 0.65;
+          const op = (Math.round(rawOp * 25) / 25).toFixed(2);
           if (w._lastO !== op) {
             w._lastO = op;
-            w.style.setProperty("--o", op);
+            w.style.opacity = op;
           }
         });
       });
@@ -5368,12 +5374,12 @@
           if (rBottom < -60 || rTop > vh + 60) return;
           const relY = (rTop + b.height * 0.5 - vh * 0.5) / vh;
           if (b.lines[0]) {
-            const s0 = `${(relY * -10).toFixed(2)}px`;
-            if (b.lines[0]._sh !== s0) { b.lines[0]._sh = s0; b.lines[0].style.setProperty("--ln-shift", s0); }
+            const s0 = `translate3d(${(relY * -10).toFixed(2)}px, 0, 0)`;
+            if (b.lines[0]._sh !== s0) { b.lines[0]._sh = s0; b.lines[0].style.transform = s0; }
           }
           if (b.lines[1]) {
-            const s1 = `${(relY * 14).toFixed(2)}px`;
-            if (b.lines[1]._sh !== s1) { b.lines[1]._sh = s1; b.lines[1].style.setProperty("--ln-shift", s1); }
+            const s1 = `translate3d(${(relY * 14).toFixed(2)}px, 0, 0)`;
+            if (b.lines[1]._sh !== s1) { b.lines[1]._sh = s1; b.lines[1].style.transform = s1; }
           }
         });
       }
@@ -5412,8 +5418,8 @@
       progAnim.active
       || touchGestureLocked
       || touchInertiaActive
-      || Math.abs(scrollTargetY - scrollCurrentY) > 0.02
-      || Math.abs(scrollFilteredTargetY - scrollCurrentY) > 0.02
+      || Math.abs(scrollTargetY - scrollCurrentY) > 0.25
+      || Math.abs(scrollFilteredTargetY - scrollCurrentY) > 0.25
     );
 
     const hasMotion = isScrolling
