@@ -167,9 +167,9 @@
   let lenis = null;
   if (window.Lenis && !reduce && finePointer) {
     lenis = new window.Lenis({
-      duration: 1.15,
+      duration: 1.32,
       easing: (t) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
-      wheelMultiplier: 1,
+      wheelMultiplier: 0.9,
       smoothWheel: true,
     });
     lenis.stop();
@@ -189,11 +189,57 @@
   let lastTouchY = 0;
   let hybridFrameId = 0;
   let hybridOwnerFrame = -1;
+
+  // Controlador táctil suavizado con límite de velocidad para evitar deslizamientos bruscos
+  let touchScrollActive = false;
+  let touchGestureLocked = false;
+  let touchInertiaActive = false;
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchLastY = 0;
+  let touchLastTime = 0;
+  let touchTargetY = 0;
+  let touchCurrentY = 0;
+  let touchVel = 0;
+  let touchIgnoreGesture = false;
+
+  const getScrollMetrics = () => {
+    if (scrollContainer && isVerticalScroller()) {
+      return {
+        el: scrollContainer,
+        current: scrollContainer.scrollTop,
+        max: Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight),
+      };
+    }
+    const docEl = document.documentElement;
+    return {
+      el: window,
+      current: window.scrollY,
+      max: Math.max(0, docEl.scrollHeight - window.innerHeight),
+    };
+  };
+
+  const applyNativeScrollY = (val) => {
+    const { el, max } = getScrollMetrics();
+    const clamped = clamp(val, 0, max);
+    if (el === window) {
+      window.scrollTo(0, clamped);
+    } else {
+      el.scrollTop = clamped;
+    }
+    if (lenis && !isVerticalScroller()) {
+      lenis.scrollTo(clamped, { immediate: true });
+    }
+    return clamped;
+  };
+
   window.addEventListener("pointerdown", (e) => {
     if (e.pointerType === "mouse" && e.button === 0) {
       if (e.clientX >= vw - 22) {
         isScrollbarDragging = true;
         navigatingUntil = 0;
+        touchInertiaActive = false;
+        touchVel = 0;
       }
     }
   }, { passive: true });
@@ -208,6 +254,8 @@
   window.addEventListener("blur", endScrollbarDrag, { passive: true });
   window.addEventListener("wheel", (e) => {
     navigatingUntil = 0;
+    touchInertiaActive = false;
+    touchVel = 0;
     if (e.deltaY < -2) {
       lastUpInputAt = performance.now();
       lastDownInputAt = 0;
@@ -220,9 +268,38 @@
     isUserTouching = true;
     navigatingUntil = 0;
     lastTouchY = e.touches && e.touches[0] ? e.touches[0].clientY : 0;
+    if (reduce || !e.touches) return;
+    if (e.touches.length !== 1) {
+      touchScrollActive = false;
+      touchGestureLocked = false;
+      touchInertiaActive = false;
+      touchVel = 0;
+      return;
+    }
+    const target = e.target;
+    const blocked = body.classList.contains("is-loading")
+      || body.classList.contains("modal-open")
+      || !!(target && target.closest && target.closest("[data-vmodal], input, textarea, select"));
+    if (blocked) {
+      touchScrollActive = false;
+      touchGestureLocked = false;
+      touchIgnoreGesture = true;
+      return;
+    }
+    touchInertiaActive = false;
+    touchVel = 0;
+    touchCurrentY = touchTargetY = scrollY();
+    touchStartX = e.touches[0].clientX;
+    touchStartY = e.touches[0].clientY;
+    touchLastY = touchStartY;
+    touchLastTime = performance.now();
+    touchScrollActive = true;
+    touchGestureLocked = false;
+    touchIgnoreGesture = false;
   }, { passive: true });
   window.addEventListener("touchmove", (e) => {
     if (!e.touches || !e.touches[0]) return;
+    const cx = e.touches[0].clientX;
     const cy = e.touches[0].clientY;
     if (cy - lastTouchY > 2) {
       lastUpInputAt = performance.now();
@@ -232,17 +309,77 @@
       lastDownInputAt = performance.now();
     }
     lastTouchY = cy;
-  }, { passive: true });
-  window.addEventListener("touchend", () => {
+
+    if (!touchScrollActive || touchIgnoreGesture || e.touches.length !== 1) return;
+    if (document.querySelector(".is-scrubbing")) {
+      touchScrollActive = false;
+      touchGestureLocked = false;
+      return;
+    }
+    if (!touchGestureLocked) {
+      const dx = cx - touchStartX;
+      const dy = cy - touchStartY;
+      if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+        touchIgnoreGesture = true;
+        touchScrollActive = false;
+        return;
+      }
+      if (Math.abs(dy) > 6 && Math.abs(dy) >= Math.abs(dx) * 1.05) {
+        touchGestureLocked = true;
+        touchLastY = cy;
+        touchLastTime = performance.now();
+        touchCurrentY = touchTargetY = scrollY();
+      } else {
+        return;
+      }
+    }
+
+    if (e.cancelable) e.preventDefault();
+    const now = performance.now();
+    const dtMs = Math.max(4, Math.min(80, now - touchLastTime));
+    const rawDy = touchLastY - cy;
+    const rawVel = (rawDy / dtMs) * 1000;
+    const maxDragVel = Math.max(4200, vh * 4.8);
+    const absVel = Math.abs(rawVel);
+    const softVel = absVel <= 2200
+      ? rawVel
+      : Math.sign(rawVel) * (2200 + (maxDragVel - 2200) * Math.tanh((absVel - 2200) / (maxDragVel - 2200)));
+    const dampedDy = (softVel * dtMs) / 1000;
+
+    touchTargetY = clamp(touchTargetY + dampedDy, 0, getScrollMetrics().max);
+    touchVel = touchVel * 0.45 + softVel * 0.55;
+    touchLastY = cy;
+    touchLastTime = now;
+    if (typeof wakeLoop === "function") wakeLoop();
+  }, { passive: false });
+  const endTouchScroll = () => {
     isUserTouching = false;
     lastTouchEndAt = performance.now();
-  }, { passive: true });
-  window.addEventListener("touchcancel", () => {
-    isUserTouching = false;
-    lastTouchEndAt = performance.now();
-  }, { passive: true });
+    if (touchScrollActive && touchGestureLocked) {
+      const sinceMove = performance.now() - touchLastTime;
+      if (sinceMove > 90) {
+        touchVel = 0;
+      } else {
+        const maxFlingVel = Math.max(3400, vh * 4.0);
+        touchVel = maxFlingVel * Math.tanh(touchVel / maxFlingVel);
+      }
+      if (Math.abs(touchVel) > 35 || Math.abs(touchTargetY - touchCurrentY) > 0.5) {
+        touchInertiaActive = true;
+        if (typeof wakeLoop === "function") wakeLoop();
+      } else {
+        touchVel = 0;
+        touchInertiaActive = false;
+      }
+    }
+    touchScrollActive = false;
+    touchGestureLocked = false;
+    touchIgnoreGesture = false;
+  };
+  window.addEventListener("touchend", endTouchScroll, { passive: true });
+  window.addEventListener("touchcancel", endTouchScroll, { passive: true });
 
   const scrollY = () => {
+    if ((touchGestureLocked || touchInertiaActive) && !reduce) return touchCurrentY;
     if (scrollContainer && isVerticalScroller()) return scrollContainer.scrollTop;
     if (lenis) {
       if (lenis.isScrolling === "native" || isScrollbarDragging || isUserTouching) return window.scrollY;
@@ -252,6 +389,10 @@
   };
 
   function scrollToTarget(target, opts = {}) {
+    touchInertiaActive = false;
+    touchVel = 0;
+    touchScrollActive = false;
+    touchGestureLocked = false;
     if (typeof wakeLoop === "function") wakeLoop();
     const el = typeof target === "string" ? $(target) : target;
     const y = typeof target === "number" ? target : (el ? el.getBoundingClientRect().top + scrollY() : 0);
@@ -571,7 +712,7 @@
       }
 
       if (!state.autoPlaySuspended && currentY < endY - 0.5) {
-        if (isUserTouching || isScrollbarDragging) {
+        if (isUserTouching || isScrollbarDragging || (touchInertiaActive && Math.abs(touchVel) > 25)) {
           state.subpixelAcc = 0;
           return undefined;
         }
@@ -4188,6 +4329,7 @@
       if (lenis) lenis.start();
       measureAll();
       AssetScheduler.schedulePump();
+      if (typeof scheduleHeroCue === "function") scheduleHeroCue(1350);
     };
     if (reduce) {
       openCurtains();
@@ -4368,35 +4510,8 @@
   });
 
   /* ---------------------------------------------------------
-     Índice y Anclas
+     Anclas & Guía sutil de desplazamiento en portada
      --------------------------------------------------------- */
-  const indexBtn = $(".nav__index");
-  const indexEl = $("#index");
-  const previewImgs = $$(".index__preview img");
-
-  function setIndex(open) {
-    if (open) {
-      previewImgs.forEach((img) => {
-        if (img.dataset.src && !img.src) {
-          img.src = img.dataset.src;
-          img.removeAttribute("data-src");
-        }
-      });
-    }
-    body.classList.toggle("index-open", open);
-    if (indexBtn) indexBtn.setAttribute("aria-expanded", String(open));
-    if (indexEl) indexEl.setAttribute("aria-hidden", String(!open));
-    if (lenis) open ? lenis.stop() : lenis.start();
-  }
-  if (indexBtn) indexBtn.addEventListener("click", () => setIndex(!body.classList.contains("index-open")));
-  addEventListener("keydown", (e) => { if (e.key === "Escape" && body.classList.contains("index-open")) setIndex(false); });
-
-  $$(".index__list a").forEach((a, i) => {
-    a.addEventListener("mouseenter", () => {
-      previewImgs.forEach((img, j) => img.classList.toggle("is-active", j === i));
-    });
-  });
-
   function goTo(href) {
     if (!href || href === "#") return;
     let target = href === "#top" ? 0 : $(href);
@@ -4426,13 +4541,7 @@
       tr.setRepertorioReveal(true, true, true, true, true);
       tr.setRepertorioFixedVars("full");
     }
-    const wasOpen = body.classList.contains("index-open");
-    if (wasOpen) {
-      setIndex(false);
-      setTimeout(() => scrollToTarget(target, { immediate: true, isNavigation: true }), 550);
-    } else {
-      scrollToTarget(target, { isNavigation: true });
-    }
+    scrollToTarget(target, { isNavigation: true });
   }
 
   $$("a[href^='#']").forEach((a) => {
@@ -4445,12 +4554,69 @@
     });
   });
 
-  const heroScrollBtn = $(".hero__scroll");
-  if (heroScrollBtn) {
-    heroScrollBtn.addEventListener("click", () => {
+  const heroCue = $("[data-hero-cue]");
+  let heroCueTimer = 0;
+  let heroCueVisible = false;
+  let heroHasScrolled = false;
+
+  function setHeroCue(visible) {
+    if (!heroCue || heroCueVisible === visible) return;
+    heroCueVisible = visible;
+    heroCue.classList.toggle("is-visible", visible);
+  }
+
+  function scheduleHeroCue(delayMs) {
+    clearTimeout(heroCueTimer);
+    if (!heroCue || !body.classList.contains("is-ready")) return;
+    if (body.classList.contains("modal-open") || document.hidden) return;
+    if (scrollY() > 6) return;
+    heroCueTimer = setTimeout(() => {
+      if (!body.classList.contains("is-ready") || body.classList.contains("modal-open") || document.hidden) return;
+      if (scrollY() <= 6) setHeroCue(true);
+    }, delayMs);
+  }
+
+  function syncHeroCueOnScroll() {
+    if (!heroCue) return;
+    const y = scrollY();
+    if (y > 6) {
+      heroHasScrolled = true;
+      clearTimeout(heroCueTimer);
+      setHeroCue(false);
+    } else if (body.classList.contains("is-ready")) {
+      setHeroCue(false);
+      scheduleHeroCue(heroHasScrolled ? 2800 : 1350);
+    }
+  }
+
+  if (heroCue) {
+    heroCue.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      clearTimeout(heroCueTimer);
+      setHeroCue(false);
+      heroHasScrolled = true;
+      const heroSeq = sequences[0];
+      if (heroSeq) {
+        heroSeq.autoPlayPaused = false;
+        heroSeq.autoPlaySuspended = false;
+      }
       const step = Math.max(window.innerHeight * 0.32, 240);
       scrollToTarget(scrollY() + step, { duration: 1.0 });
+      playTactileTick(660, 0.02, 0.015);
     });
+
+    addEventListener("scroll", syncHeroCueOnScroll, { passive: true });
+    if (scrollContainer) scrollContainer.addEventListener("scroll", syncHeroCueOnScroll, { passive: true });
+    addEventListener("wheel", (e) => {
+      if (Math.abs(e.deltaY) > 1) syncHeroCueOnScroll();
+    }, { passive: true });
+    addEventListener("touchmove", syncHeroCueOnScroll, { passive: true });
+    addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "PageDown" || e.key === " " || e.key === "End") {
+        syncHeroCueOnScroll();
+      }
+    }, { passive: true });
   }
 
   /* ---------------------------------------------------------
@@ -4805,7 +4971,31 @@
     hybridFrameId++;
     const dt = Math.min(0.1, Math.max(0.001, (now - last) / 1000));
     last = now;
-    if (lenis && !isVerticalScroller()) lenis.raf(now);
+    if ((touchGestureLocked || touchInertiaActive) && !reduce) {
+      const { max } = getScrollMetrics();
+      if (touchInertiaActive) {
+        touchTargetY = clamp(touchTargetY + touchVel * dt, 0, max);
+        touchVel *= Math.exp(-2.6 * dt);
+        if (touchTargetY <= 0 || touchTargetY >= max) touchVel = 0;
+        if (Math.abs(touchVel) < 12) touchVel = 0;
+      }
+      const followK = touchGestureLocked ? (1 - Math.exp(-38 * dt)) : (1 - Math.exp(-22 * dt));
+      touchCurrentY += (touchTargetY - touchCurrentY) * followK;
+      if (Math.abs(touchTargetY - touchCurrentY) < 0.25 && touchVel === 0) {
+        touchCurrentY = touchTargetY;
+        if (!touchGestureLocked) touchInertiaActive = false;
+      }
+      touchCurrentY = applyNativeScrollY(touchCurrentY);
+    } else if (lenis && !isVerticalScroller()) {
+      if (now >= navigatingUntil && !isUserTouching && !isScrollbarDragging) {
+        const lead = (lenis.targetScroll || 0) - (lenis.animatedScroll || 0);
+        const maxLead = Math.max(460, vh * 0.76);
+        if (Math.abs(lead) > maxLead) {
+          lenis.targetScroll = (lenis.animatedScroll || 0) + Math.sign(lead) * maxLead;
+        }
+      }
+      lenis.raf(now);
+    }
     const y = scrollY();
     const dy = y - lastY;
     const isScrolling = Math.abs(dy) > 0.05;
@@ -5009,11 +5199,18 @@
     const hasMotion = isScrolling
       || cursorMoving
       || hybridOwnerFrame === hybridFrameId
+      || touchGestureLocked
+      || touchInertiaActive
       || (lenis && (lenis.isScrolling || Math.abs((lenis.targetScroll || 0) - y) > 0.5))
       || seqStillAnimating
       || now < navigatingUntil;
 
     if (hasMotion) lastActivityAt = now;
+    if (y > 6 && heroCueVisible) {
+      heroHasScrolled = true;
+      clearTimeout(heroCueTimer);
+      setHeroCue(false);
+    }
     lastY = y;
 
     if (hasMotion || (now - lastActivityAt) < 350) {
@@ -5021,7 +5218,12 @@
     }
   }
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) wakeLoop();
+    if (document.hidden) {
+      clearTimeout(heroCueTimer);
+    } else {
+      wakeLoop();
+      if (scrollY() <= 6) scheduleHeroCue(heroHasScrolled ? 2800 : 1350);
+    }
   });
   wakeLoop();
 })();
