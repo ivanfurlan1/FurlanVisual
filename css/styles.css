@@ -42,6 +42,7 @@
 html {
   background: var(--ink);
   color: var(--bone);
+  scroll-behavior: auto !important;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
 }
@@ -537,7 +538,6 @@ body.nav-hidden .nav,
   overflow: hidden;
   background: #070706;
   opacity: var(--frame-opacity, 1);
-  transform-style: preserve-3d;
   backface-visibility: hidden;
   -webkit-backface-visibility: hidden;
 }
@@ -904,6 +904,7 @@ body.is-ready .hero__line > span { transform: translate3d(0, 0, 0); }
 }
 .seq--hero.is-scrolled .hero-cue {
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
   animation-play-state: paused;
   transition: opacity 0.32s var(--ease), transform 0.38s var(--ease), visibility 0s linear 0.32s;
@@ -1440,6 +1441,7 @@ body.is-ready .hero__line > span { transform: translate3d(0, 0, 0); }
   opacity: var(--cinema-frame-op, 1);
   clip-path: var(--cinema-clip, inset(48.2% 8% 48.2% 8% round 3px));
   border: 1px solid rgba(236, 232, 225, var(--cinema-border, 0.1));
+  will-change: clip-path, opacity;
 }
 .seq--cinema .seq__veil {
   opacity: var(--cinema-veil, 0.25);

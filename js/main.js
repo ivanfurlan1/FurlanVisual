@@ -119,7 +119,7 @@
     fetchConcurrency: isSaveData ? 2 : (isConstrainedNet ? 3 : 6),
     backgroundFetchConcurrency: isSaveData ? 0 : (isConstrainedNet ? 1 : 2),
     bundleConcurrency: isSaveData ? 2 : (isConstrainedNet ? 2 : 3),
-    decodeConcurrency: isLowMem ? 2 : 4,
+    decodeConcurrency: isLowMem ? 1 : 2,
     blobBudgetBytes: (isLowMem ? 160 : 320) * 1024 * 1024,
     bitmapBehind: isLowMem ? 8 : 12,
     bitmapAhead: isLowMem ? 22 : 36,
@@ -162,55 +162,63 @@
   })();
 
   /* ---------------------------------------------------------
-     Scroll suave (Lenis, sólo con puntero fino)
+     Motor unificado de scroll sedoso (60/120/144fps sin conflictos)
+     Combina rueda de mouse, trackpad de precisión, tacto 1:1, inercia
+     acotada anti-exageración y auto-reproducción híbrida en un único estado.
      --------------------------------------------------------- */
-  let lenis = null;
-  if (window.Lenis && !reduce && finePointer) {
-    lenis = new window.Lenis({
-      duration: 1.32,
-      easing: (t) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
-      wheelMultiplier: 0.9,
-      smoothWheel: true,
-    });
-    lenis.stop();
-  }
-
   const scrollContainer = $("#top");
   const isVerticalScroller = () =>
     vw <= 900 || (window.matchMedia && window.matchMedia("(max-aspect-ratio: 1/1)").matches);
 
+  let scrollEnabled = false;
   let isUserTouching = false;
   let isScrollbarDragging = false;
-  let lastNativeScrollAt = 0;
-  let lastTouchEndAt = 0;
-  let lastDownInputAt = 0;
   let navigatingUntil = 0;
-  let lastUpInputAt = 0;
-  let lastTouchY = 0;
   let hybridFrameId = 0;
   let hybridOwnerFrame = -1;
+  let activeScrubCount = 0;
+  let cachedMaxScroll = 0;
 
-  // Controlador táctil adaptativo, sin reflows en el loop (60/120fps)
+  let scrollCurrentY = 0;
+  let scrollTargetY = 0;
+  let scrollFilteredTargetY = 0;
+  let scrollInputKind = "wheel"; // "wheel" | "trackpad" | "touch" | "programmatic" | "native"
+  let trackpadHintUntil = 0;
+  let lastAppliedDomY = -1;
+  let actualDomScrollY = 0;
+  let isWritingDomScroll = false;
+
+  // Estado táctil 1:1 durante el arrastre + inercia analítica post-soltado
   let touchScrollActive = false;
   let touchGestureLocked = false;
   let touchInertiaActive = false;
   let touchStartX = 0;
   let touchStartY = 0;
+  let touchAnchorScrollY = 0;
   let touchLastY = 0;
   let touchLastTime = 0;
-  let touchTargetY = 0;
-  let touchCurrentY = 0;
   let touchVel = 0;
-  let touchInertiaFriction = 2.6;
+  let touchInertiaFriction = 2.55;
   let touchTotalDy = 0;
   let touchDirRecorded = false;
   let lastTouchSwipeDir = 0;
   let lastTouchSwipeAt = 0;
   let touchStreak = 0;
   let touchIgnoreGesture = false;
-  let activeScrubCount = 0;
-  let cachedMaxScroll = 0;
-  let lastAppliedScrollY = -1;
+  const touchSamples = [];
+
+  // Animación programática (anclas, barra de scrub, cue de portada)
+  const progAnim = {
+    active: false,
+    fromY: 0,
+    toY: 0,
+    startTime: 0,
+    durationMs: 1000,
+    isNavigation: false,
+  };
+
+  const readDomScrollY = () =>
+    (scrollContainer && isVerticalScroller()) ? scrollContainer.scrollTop : window.scrollY;
 
   const refreshMaxScroll = () => {
     if (scrollContainer && isVerticalScroller()) {
@@ -218,59 +226,197 @@
     } else {
       cachedMaxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     }
+    scrollCurrentY = clamp(scrollCurrentY, 0, cachedMaxScroll);
+    scrollTargetY = clamp(scrollTargetY, 0, cachedMaxScroll);
+    scrollFilteredTargetY = clamp(scrollFilteredTargetY, 0, cachedMaxScroll);
     return cachedMaxScroll;
   };
 
-  const applyNativeScrollY = (val) => {
+  const writeDomScrollY = (val) => {
     const clamped = clamp(val, 0, cachedMaxScroll);
-    if (Math.abs(clamped - lastAppliedScrollY) >= 0.35 || clamped === 0 || clamped === cachedMaxScroll) {
-      lastAppliedScrollY = clamped;
+    if (Math.abs(clamped - lastAppliedDomY) > 0.0005 || clamped === 0 || clamped === cachedMaxScroll) {
+      lastAppliedDomY = clamped;
+      isWritingDomScroll = true;
       if (scrollContainer && isVerticalScroller()) {
         scrollContainer.scrollTop = clamped;
       } else {
         window.scrollTo(0, clamped);
-        if (lenis) lenis.scrollTo(clamped, { immediate: true });
+      }
+      isWritingDomScroll = false;
+    }
+    actualDomScrollY = readDomScrollY();
+    return clamped;
+  };
+
+  const syncScrollFromDom = (domY) => {
+    const clamped = clamp(domY, 0, cachedMaxScroll);
+    scrollCurrentY = clamped;
+    scrollTargetY = clamped;
+    scrollFilteredTargetY = clamped;
+    lastAppliedDomY = clamped;
+    actualDomScrollY = clamped;
+  };
+
+  const setActiveHybridSuspended = (suspended) => {
+    const y = scrollCurrentY;
+    if (typeof sequences !== "undefined") {
+      for (let i = 0; i < sequences.length; i++) {
+        const s = sequences[i];
+        if (!s.isHybrid) continue;
+        const endY = s.top + s.len + Math.round(Math.min(vh * 0.13, 105)) + 40;
+        if (y + vh >= s.top - 40 && y <= endY) {
+          s.autoPlaySuspended = suspended;
+        }
       }
     }
-    return clamped;
+    if (typeof traceReels !== "undefined") {
+      for (let i = 0; i < traceReels.length; i++) {
+        const tr = traceReels[i];
+        if (!tr.isHybrid) continue;
+        if (y + vh >= tr.top - 40 && y <= tr.top + tr.len + 40) {
+          tr.autoPlaySuspended = suspended;
+        }
+      }
+    }
+  };
+
+  const cancelAutoAnimationsOnUserInput = () => {
+    progAnim.active = false;
+    navigatingUntil = 0;
   };
 
   window.addEventListener("pointerdown", (e) => {
     if (e.pointerType === "mouse" && e.button === 0) {
       if (e.clientX >= vw - 22) {
         isScrollbarDragging = true;
-        navigatingUntil = 0;
+        cancelAutoAnimationsOnUserInput();
         touchInertiaActive = false;
         touchVel = 0;
       }
     }
   }, { passive: true });
+
   const endScrollbarDrag = () => {
     if (isScrollbarDragging) {
       isScrollbarDragging = false;
-      lastNativeScrollAt = performance.now();
+      syncScrollFromDom(readDomScrollY());
     }
   };
   window.addEventListener("pointerup", endScrollbarDrag, { passive: true });
   window.addEventListener("pointercancel", endScrollbarDrag, { passive: true });
   window.addEventListener("blur", endScrollbarDrag, { passive: true });
+
+  const handleExternalScrollEvent = () => {
+    if (isWritingDomScroll) return;
+    const domY = readDomScrollY();
+    if (isScrollbarDragging || Math.abs(domY - lastAppliedDomY) > 2.5) {
+      const prevY = scrollCurrentY;
+      syncScrollFromDom(domY);
+      progAnim.active = false;
+      touchInertiaActive = false;
+      touchVel = 0;
+      if (domY < prevY - 1.5) setActiveHybridSuspended(true);
+      else if (domY > prevY + 1.5) setActiveHybridSuspended(false);
+    }
+    if (typeof wakeLoop === "function") wakeLoop();
+  };
+  window.addEventListener("scroll", handleExternalScrollEvent, { passive: true });
+  if (scrollContainer) scrollContainer.addEventListener("scroll", handleExternalScrollEvent, { passive: true });
+
   window.addEventListener("wheel", (e) => {
-    navigatingUntil = 0;
+    if (reduce || !scrollEnabled || e.ctrlKey) return;
+    if (body.classList.contains("is-loading") || body.classList.contains("modal-open")) return;
+    if (e.target && e.target.closest && e.target.closest("[data-vmodal]")) return;
+    if (Math.abs(e.deltaY) < 0.01) return;
+
+    if (e.cancelable) e.preventDefault();
+    cancelAutoAnimationsOnUserInput();
     touchInertiaActive = false;
     touchVel = 0;
-    if (e.deltaY < -2) {
-      lastUpInputAt = performance.now();
-      lastDownInputAt = 0;
-    } else if (e.deltaY > 1) {
-      lastUpInputAt = 0;
-      lastDownInputAt = performance.now();
+    refreshMaxScroll();
+
+    const now = performance.now();
+    let rawDelta = e.deltaY;
+    if (e.deltaMode === 1) rawDelta *= 36;
+    else if (e.deltaMode === 2) rawDelta *= vh * 0.85;
+
+    // Distingue trackpad de precisión vs rueda discreta de mouse con histéresis de 380ms
+    const absRaw = Math.abs(e.deltaY);
+    const looksLikeTrackpad = e.deltaMode === 0 && (
+      absRaw < 44
+      || !Number.isInteger(e.deltaY)
+      || (absRaw < 110 && absRaw % 10 !== 0 && now < trackpadHintUntil)
+    );
+    if (e.deltaMode === 0 && absRaw < 44 && (absRaw < 25 || absRaw % 10 !== 0)) {
+      trackpadHintUntil = now + 380;
     }
-  }, { passive: true });
+    const isTrackpad = looksLikeTrackpad || (e.deltaMode === 0 && now < trackpadHintUntil && absRaw < 120);
+    scrollInputKind = isTrackpad ? "trackpad" : "wheel";
+
+    if (rawDelta < -1.5) setActiveHybridSuspended(true);
+    else if (rawDelta > 1.5) setActiveHybridSuspended(false);
+
+    const baseMult = isTrackpad ? 0.94 : 0.88;
+    const maxSingle = Math.max(180, vh * 0.28);
+    let delta = Math.sign(rawDelta) * Math.min(Math.abs(rawDelta) * baseMult, maxSingle);
+
+    const lead = scrollTargetY - scrollCurrentY;
+    const maxLead = isTrackpad ? Math.max(440, vh * 0.65) : Math.max(500, vh * 0.72);
+
+    if (Math.sign(delta) !== Math.sign(lead) && Math.abs(lead) > 1) {
+      // Cambio de dirección instantáneo y limpio
+      scrollTargetY = clamp(scrollCurrentY + delta, 0, cachedMaxScroll);
+      scrollFilteredTargetY = scrollCurrentY + (scrollFilteredTargetY - scrollCurrentY) * 0.35;
+    } else {
+      const sameLead = Math.max(0, Math.sign(delta) * lead);
+      const ratio = clamp(sameLead / maxLead, 0, 1);
+      const cushion = ratio < 0.35 ? 1 : Math.max(0.06, 1 - Math.pow((ratio - 0.35) / 0.65, 1.35));
+      scrollTargetY = clamp(scrollTargetY + delta * cushion, 0, cachedMaxScroll);
+      scrollTargetY = clamp(scrollTargetY, Math.max(0, scrollCurrentY - maxLead), Math.min(cachedMaxScroll, scrollCurrentY + maxLead));
+    }
+
+    if (typeof wakeLoop === "function") wakeLoop();
+  }, { passive: false });
+
+  window.addEventListener("keydown", (e) => {
+    if (reduce || !scrollEnabled) return;
+    if (body.classList.contains("is-loading") || body.classList.contains("modal-open")) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const target = e.target;
+    if (target && target.closest && target.closest("input, textarea, select, [contenteditable], .seq__scrub, [data-vmodal]")) return;
+
+    let delta = 0;
+    let isJump = false;
+    if (e.key === "ArrowDown") delta = Math.max(100, vh * 0.14);
+    else if (e.key === "ArrowUp") delta = -Math.max(100, vh * 0.14);
+    else if (e.key === "PageDown" || (e.key === " " && !e.shiftKey)) delta = vh * 0.82;
+    else if (e.key === "PageUp" || (e.key === " " && e.shiftKey)) delta = -vh * 0.82;
+    else if (e.key === "Home") { delta = -cachedMaxScroll; isJump = true; }
+    else if (e.key === "End") { delta = cachedMaxScroll; isJump = true; }
+    else return;
+
+    e.preventDefault();
+    refreshMaxScroll();
+    if (delta < 0) setActiveHybridSuspended(true);
+    else if (delta > 0) setActiveHybridSuspended(false);
+
+    if (isJump) {
+      scrollToTarget(e.key === "Home" ? 0 : cachedMaxScroll, { duration: 1.05, isNavigation: true });
+    } else {
+      cancelAutoAnimationsOnUserInput();
+      touchInertiaActive = false;
+      touchVel = 0;
+      scrollInputKind = "wheel";
+      const maxLead = Math.max(600, vh * 0.9);
+      scrollTargetY = clamp(scrollTargetY + delta, 0, cachedMaxScroll);
+      scrollTargetY = clamp(scrollTargetY, Math.max(0, scrollCurrentY - maxLead), Math.min(cachedMaxScroll, scrollCurrentY + maxLead));
+      if (typeof wakeLoop === "function") wakeLoop();
+    }
+  });
+
   window.addEventListener("touchstart", (e) => {
     isUserTouching = true;
-    navigatingUntil = 0;
-    lastTouchY = e.touches && e.touches[0] ? e.touches[0].clientY : 0;
-    if (reduce || !e.touches) return;
+    if (reduce || !scrollEnabled || !e.touches) return;
     if (e.touches.length !== 1) {
       touchScrollActive = false;
       touchGestureLocked = false;
@@ -288,33 +434,29 @@
       touchIgnoreGesture = true;
       return;
     }
+    cancelAutoAnimationsOnUserInput();
     touchInertiaActive = false;
     touchVel = 0;
     refreshMaxScroll();
-    touchCurrentY = touchTargetY = scrollY();
-    lastAppliedScrollY = touchCurrentY;
+    const cur = scrollCurrentY;
+    touchAnchorScrollY = cur;
     touchStartX = e.touches[0].clientX;
     touchStartY = e.touches[0].clientY;
     touchLastY = touchStartY;
     touchLastTime = performance.now();
     touchTotalDy = 0;
     touchDirRecorded = false;
+    touchSamples.length = 0;
+    touchSamples.push({ t: touchLastTime, y: touchStartY });
     touchScrollActive = true;
     touchGestureLocked = false;
     touchIgnoreGesture = false;
   }, { passive: true });
+
   window.addEventListener("touchmove", (e) => {
-    if (!e.touches || !e.touches[0]) return;
+    if (!e.touches || !e.touches[0] || reduce || !scrollEnabled) return;
     const cx = e.touches[0].clientX;
     const cy = e.touches[0].clientY;
-    if (cy - lastTouchY > 2) {
-      lastUpInputAt = performance.now();
-      lastDownInputAt = 0;
-    } else if (cy - lastTouchY < -2) {
-      lastUpInputAt = 0;
-      lastDownInputAt = performance.now();
-    }
-    lastTouchY = cy;
 
     if (!touchScrollActive || touchIgnoreGesture || e.touches.length !== 1) return;
     if (activeScrubCount > 0) {
@@ -330,11 +472,15 @@
         touchScrollActive = false;
         return;
       }
-      if (Math.abs(dy) > 6 && Math.abs(dy) >= Math.abs(dx) * 1.05) {
+      if (Math.abs(dy) > 5 && Math.abs(dy) >= Math.abs(dx) * 1.05) {
         touchGestureLocked = true;
+        touchStartY = cy;
         touchLastY = cy;
+        touchAnchorScrollY = scrollCurrentY;
         touchLastTime = performance.now();
-        touchCurrentY = touchTargetY = scrollY();
+        touchSamples.length = 0;
+        touchSamples.push({ t: touchLastTime, y: cy });
+        scrollInputKind = "touch";
       } else {
         return;
       }
@@ -342,12 +488,11 @@
 
     if (e.cancelable) e.preventDefault();
     const now = performance.now();
-    const dtMs = Math.max(4, Math.min(80, now - touchLastTime));
     const rawDy = touchLastY - cy;
     touchTotalDy += rawDy;
     if (!touchDirRecorded && Math.abs(rawDy) > 1) {
       const dir = Math.sign(rawDy);
-      if (dir === lastTouchSwipeDir && (now - lastTouchSwipeAt) < 480) {
+      if (dir === lastTouchSwipeDir && (now - lastTouchSwipeAt) < 460) {
         touchStreak = Math.min(4, touchStreak + 1);
       } else {
         touchStreak = 1;
@@ -356,56 +501,71 @@
       touchDirRecorded = true;
     }
 
-    const rawVel = (rawDy / dtMs) * 1000;
-    const absVel = Math.abs(rawVel);
-    const longTravel = Math.abs(touchTotalDy) > Math.max(150, vh * 0.22);
-    const exaggerated = (longTravel && absVel > 1350) || (touchStreak >= 2 && absVel > 1050);
+    if (rawDy < -1.5) setActiveHybridSuspended(true);
+    else if (rawDy > 1.5) setActiveHybridSuspended(false);
 
-    let softVel;
-    if (exaggerated) {
-      const excess = clamp((absVel - 1050) / 2200, 0, 1);
-      const boost = 1 + excess * 0.7 + (touchStreak >= 2 ? 0.25 : 0);
-      const maxBoostVel = Math.max(6600, vh * 7.5);
-      softVel = maxBoostVel * Math.tanh((rawVel * boost) / maxBoostVel);
-    } else {
-      const maxDragVel = Math.max(4200, vh * 4.8);
-      softVel = absVel <= 2200
-        ? rawVel
-        : Math.sign(rawVel) * (2200 + (maxDragVel - 2200) * Math.tanh((absVel - 2200) / (maxDragVel - 2200)));
+    // Seguimiento 1:1 exacto al dedo (cero lag o elástico mientras hay contacto)
+    const nextY = clamp(touchAnchorScrollY + (touchStartY - cy), 0, cachedMaxScroll);
+    scrollTargetY = nextY;
+    scrollFilteredTargetY = nextY;
+
+    touchSamples.push({ t: now, y: cy });
+    while (touchSamples.length > 12 || (touchSamples.length > 2 && now - touchSamples[0].t > 110)) {
+      touchSamples.shift();
     }
-    const dampedDy = (softVel * dtMs) / 1000;
 
-    touchTargetY = clamp(touchTargetY + dampedDy, 0, cachedMaxScroll);
-    touchVel = touchVel * 0.45 + softVel * 0.55;
     touchLastY = cy;
     touchLastTime = now;
     if (typeof wakeLoop === "function") wakeLoop();
   }, { passive: false });
+
   const endTouchScroll = () => {
     isUserTouching = false;
-    lastTouchEndAt = performance.now();
     if (touchScrollActive && touchGestureLocked) {
       const now = performance.now();
       const sinceMove = now - touchLastTime;
       lastTouchSwipeAt = now;
-      if (sinceMove > 90) {
-        touchVel = 0;
-        touchInertiaFriction = 2.6;
-      } else {
-        const longTravel = Math.abs(touchTotalDy) > Math.max(150, vh * 0.22);
-        const endExaggerated = (longTravel && Math.abs(touchVel) > 1350) || (touchStreak >= 2 && Math.abs(touchVel) > 1050);
-        const maxFlingVel = endExaggerated ? Math.max(5600, vh * 6.4) : Math.max(3400, vh * 4.0);
-        touchInertiaFriction = endExaggerated ? 2.05 : 2.6;
-        touchVel = maxFlingVel * Math.tanh(touchVel / maxFlingVel);
+
+      let releaseVel = 0;
+      if (sinceMove <= 75 && touchSamples.length >= 2) {
+        const newest = touchSamples[touchSamples.length - 1];
+        let oldest = touchSamples[0];
+        for (let i = touchSamples.length - 2; i >= 0; i--) {
+          if (newest.t - touchSamples[i].t >= 18) {
+            oldest = touchSamples[i];
+            if (newest.t - oldest.t >= 60) break;
+          }
+        }
+        const dtMs = newest.t - oldest.t;
+        if (dtMs >= 10) {
+          releaseVel = ((oldest.y - newest.y) / dtMs) * 1000;
+        }
       }
-      if (Math.abs(touchVel) > 35 || Math.abs(touchTargetY - touchCurrentY) > 0.5) {
+
+      const absVel = Math.abs(releaseVel);
+      if (absVel > 35) {
+        // Suavizado anti-exageración solo en la inercia post-soltado
+        const knee = 1450;
+        const longTravel = Math.abs(touchTotalDy) > Math.max(150, vh * 0.22);
+        const intentionalFast = touchStreak >= 2 || (longTravel && absVel > 1650);
+        const maxFlingVel = intentionalFast ? Math.max(3200, vh * 3.85) : Math.max(2450, vh * 2.95);
+        touchInertiaFriction = intentionalFast ? 2.35 : 2.65;
+        if (absVel <= knee) {
+          touchVel = releaseVel;
+        } else {
+          touchVel = Math.sign(releaseVel) * (knee + (maxFlingVel - knee) * Math.tanh((absVel - knee) / (maxFlingVel - knee)));
+        }
         touchInertiaActive = true;
+        scrollInputKind = "touch";
+        if (touchVel < -40) setActiveHybridSuspended(true);
+        else if (touchVel > 40) setActiveHybridSuspended(false);
         if (typeof wakeLoop === "function") wakeLoop();
       } else {
         touchVel = 0;
         touchInertiaActive = false;
       }
     }
+    touchSamples.length = 0;
     touchScrollActive = false;
     touchGestureLocked = false;
     touchIgnoreGesture = false;
@@ -414,13 +574,8 @@
   window.addEventListener("touchcancel", endTouchScroll, { passive: true });
 
   const scrollY = () => {
-    if ((touchGestureLocked || touchInertiaActive) && !reduce) return touchCurrentY;
-    if (scrollContainer && isVerticalScroller()) return scrollContainer.scrollTop;
-    if (lenis) {
-      if (lenis.isScrolling === "native" || isScrollbarDragging || isUserTouching) return window.scrollY;
-      return lenis.scroll;
-    }
-    return window.scrollY;
+    if (reduce) return readDomScrollY();
+    return scrollCurrentY;
   };
 
   function scrollToTarget(target, opts = {}) {
@@ -428,24 +583,31 @@
     touchVel = 0;
     touchScrollActive = false;
     touchGestureLocked = false;
-    if (typeof wakeLoop === "function") wakeLoop();
+    refreshMaxScroll();
+
     const el = typeof target === "string" ? $(target) : target;
-    const y = typeof target === "number" ? target : (el ? el.getBoundingClientRect().top + scrollY() : 0);
+    const rawY = typeof target === "number" ? target : (el ? el.getBoundingClientRect().top + readDomScrollY() : 0);
+    const y = clamp(rawY, 0, cachedMaxScroll);
+
     if (opts.isNavigation) {
-      const durMs = Math.round(((opts.duration || 1.35) + 0.25) * 1000);
+      const durMs = Math.round(((opts.duration || 1.25) + 0.2) * 1000);
       navigatingUntil = opts.immediate ? 0 : (performance.now() + durMs);
     }
-    if (scrollContainer && isVerticalScroller()) {
-      if (reduce || opts.immediate) {
-        scrollContainer.scrollTop = y;
-      } else {
-        scrollContainer.scrollTo({ top: y, behavior: "smooth" });
-      }
-    } else if (lenis) {
-      lenis.scrollTo(y, { duration: opts.duration || 1.35, immediate: !!opts.immediate });
+
+    if (reduce || opts.immediate) {
+      progAnim.active = false;
+      syncScrollFromDom(y);
+      writeDomScrollY(y);
     } else {
-      window.scrollTo({ top: y, behavior: reduce || opts.immediate ? "auto" : "smooth" });
+      progAnim.active = true;
+      progAnim.fromY = scrollCurrentY;
+      progAnim.toY = y;
+      progAnim.startTime = performance.now();
+      progAnim.durationMs = Math.max(120, Math.round((opts.duration || 1.15) * 1000));
+      progAnim.isNavigation = !!opts.isNavigation;
+      scrollInputKind = "programmatic";
     }
+    if (typeof wakeLoop === "function") wakeLoop();
   }
 
   function bindTimelineScrub(scrubEl, onSeek, onStateChange) {
@@ -645,137 +807,24 @@
   }
 
   /* ---------------------------------------------------------
-     MOTOR HÍBRIDO DE AUTO-REPRODUCCIÓN Y CONTROL DE SCROLL
+     MOTOR HÍBRIDO UNIFICADO DE AUTO-REPRODUCCIÓN
+     Devuelve la especificación activa para integrarla en el paso único de scroll.
      --------------------------------------------------------- */
-  function runHybridScrollEngine({ top, len, dt, viewportEntry, rawP, baseDuration, speedScale = 1, peekPx: customPeekPx, minSpeed = 0.45, state, hasFrames, isHero }) {
-    if (reduce) return undefined;
-    if (hybridOwnerFrame === hybridFrameId) return undefined;
-    const now = performance.now();
-    if (now < navigatingUntil) {
-      state.lastTrackedY = scrollY();
-      state.subpixelAcc = 0;
-      state.upScrollAcc = 0;
-      state.autoRamp = 0;
-      return undefined;
+  function getActiveHybridSpec(y, now) {
+    if (reduce || !scrollEnabled || now < navigatingUntil) return null;
+    if (typeof sequences !== "undefined") {
+      for (let i = 0; i < sequences.length; i++) {
+        const spec = sequences[i].getHybridAutoPlaySpec(y, now);
+        if (spec) return spec;
+      }
     }
-    const dtSec = Math.min(dt || 0.016, 0.04);
-    const peekPx = customPeekPx !== undefined ? customPeekPx : Math.round(Math.min(vh * 0.13, 105));
-    const endY = top + len + peekPx;
-    const y = scrollY();
-    const isFullyInView = isHero ? (rawP >= 0.008) : (viewportEntry >= 0.94 || rawP >= -0.06);
-    const inActiveZone = isFullyInView && y < endY - 0.5;
-
-    if (!inActiveZone || state.autoPlayPaused || !hasFrames) {
-      if (y >= endY - 0.5 || (!isHero && viewportEntry < 0.8) || (isHero && rawP < 0.005)) {
-        state.autoPlaySuspended = false;
-        state.subpixelAcc = 0;
-        state.upScrollAcc = 0;
-        state.autoRamp = 0;
-        state.lastTrackedY = undefined;
-      } else if (!hasFrames && inActiveZone) {
-        state.lastTrackedY = (scrollContainer && isVerticalScroller()) ? scrollContainer.scrollTop : y;
-        state.subpixelAcc = 0;
-        state.autoRamp = 0;
+    if (typeof traceReels !== "undefined") {
+      for (let i = 0; i < traceReels.length; i++) {
+        const spec = traceReels[i].getHybridAutoPlaySpec(y, now);
+        if (spec) return spec;
       }
-      return undefined;
     }
-
-    hybridOwnerFrame = hybridFrameId;
-
-    let speedFactor = speedScale;
-    if (rawP > 0.84) {
-      const tDecel = clamp((rawP - 0.84) / (0.16 + peekPx / Math.max(1, len)), 0, 1);
-      speedFactor *= Math.max(minSpeed, 1.0 - Math.pow(tDecel, 1.15) * (1.0 - minSpeed));
-    }
-
-    const autoSpeed = (len / Math.max(4, baseDuration)) * speedFactor;
-    const autoDy = autoSpeed * dtSec;
-
-    if (lenis && !isVerticalScroller()) {
-      const targetY = lenis.targetScroll !== undefined ? lenis.targetScroll : y;
-      const userDiff = targetY - y;
-
-      if (isUserTouching || isScrollbarDragging || lenis.isScrolling === "native") {
-        if (userDiff > 1.5) state.autoPlaySuspended = false;
-        state.subpixelAcc = 0;
-        return undefined;
-      }
-
-      if (userDiff < -4.0) {
-        state.autoPlaySuspended = true;
-        state.subpixelAcc = 0;
-        return undefined;
-      } else if (userDiff > 1.5) {
-        state.autoPlaySuspended = false;
-      }
-
-      if (!state.autoPlaySuspended) {
-        const userForwardLead = Math.max(0, userDiff);
-        const userDy = userForwardLead * (1 - Math.exp(-12 * dtSec));
-        const totalDy = autoDy + userDy;
-        const baseIntY = Math.round(y);
-        state.subpixelAcc = (state.subpixelAcc || 0) + totalDy;
-        const intStep = Math.floor(state.subpixelAcc);
-        state.subpixelAcc -= intStep;
-        const nextIntY = Math.min(Math.round(endY), baseIntY + intStep);
-        const remainingLead = Math.max(0, userForwardLead - userDy);
-
-        if (intStep >= 1 || lenis.isScrolling === "smooth") {
-          if (lenis.targetScroll === nextIntY) lenis.targetScroll = lenis.animatedScroll;
-          lenis.scrollTo(nextIntY, { immediate: true });
-        }
-
-        if (nextIntY >= Math.round(endY) && remainingLead > 0.5) {
-          state.subpixelAcc = 0;
-          lenis.scrollTo(nextIntY + remainingLead, { programmatic: false });
-          return endY;
-        }
-        if (remainingLead > 0.5) {
-          lenis.targetScroll = nextIntY + remainingLead;
-        }
-        return Math.min(endY, nextIntY + state.subpixelAcc);
-      }
-      return undefined;
-    } else {
-      const scroller = (scrollContainer && isVerticalScroller()) ? scrollContainer : window;
-      const currentY = (scrollContainer && isVerticalScroller()) ? scrollContainer.scrollTop : window.scrollY;
-
-      if (state.lastTrackedY === undefined) state.lastTrackedY = currentY;
-      const scrollDelta = currentY - state.lastTrackedY;
-      state.lastTrackedY = currentY;
-
-      if (scrollDelta < -1.5) {
-        state.autoPlaySuspended = true;
-        state.subpixelAcc = 0;
-        return undefined;
-      } else if (scrollDelta > 1.5) {
-        state.autoPlaySuspended = false;
-      }
-
-      if (!state.autoPlaySuspended && currentY < endY - 0.5) {
-        if (isUserTouching || isScrollbarDragging || (touchInertiaActive && Math.abs(touchVel) > 25)) {
-          state.subpixelAcc = 0;
-          return undefined;
-        }
-        if (scrollDelta > Math.max(2.5, autoDy * 1.8)) {
-          state.subpixelAcc = 0;
-          return undefined;
-        }
-        state.subpixelAcc = (state.subpixelAcc || 0) + autoDy;
-        if (state.subpixelAcc >= 1) {
-          const intStep = Math.floor(state.subpixelAcc);
-          state.subpixelAcc -= intStep;
-          const nextY = Math.min(endY, currentY + intStep);
-          if (scroller === window) window.scrollTo(0, nextY);
-          else scroller.scrollTop = nextY;
-          const actualY = (scroller === window) ? window.scrollY : scroller.scrollTop;
-          state.lastTrackedY = actualY;
-          return Math.min(endY, actualY + state.subpixelAcc);
-        }
-        return Math.min(endY, currentY + state.subpixelAcc);
-      }
-      return undefined;
-    }
+    return null;
   }
 
   /* ---------------------------------------------------------
@@ -2198,6 +2247,44 @@
       });
     }
 
+    getHybridAutoPlaySpec(y, now) {
+      if (!this.isHybrid) return null;
+      const rawP = (y - this.top) / this.len;
+      const viewportEntry = clamp((y + vh - this.top) / vh, 0, 1);
+      const nextTraceTop = (this.isCinema && typeof traceReels !== "undefined" && traceReels.length) ? traceReels[0].top : (this.top + this.len);
+      const peekPx = this.isCinema ? Math.max(2, (nextTraceTop - (this.top + this.len)) + 2) : Math.round(Math.min(vh * 0.13, 105));
+      const endY = this.top + this.len + peekPx;
+      const isFullyInView = this.isHero ? (rawP >= 0.008) : (viewportEntry >= 0.94 || rawP >= -0.06);
+      const inActiveZone = isFullyInView && y < endY - 0.5 && !(this.isCinema && y >= nextTraceTop);
+
+      if (!inActiveZone) {
+        if (y >= endY - 0.5 || (!this.isHero && viewportEntry < 0.8) || (this.isHero && rawP < 0.005)) {
+          this.autoPlaySuspended = false;
+        }
+        return null;
+      }
+
+      const curIdx = clamp(Math.round(this.cur), 0, this.count - 1);
+      const startNeed = Math.min(36, Math.max(12, Math.ceil(this.count * 0.2)));
+      const startDecode = Math.min(12, startNeed);
+      const bank = this.ensureBank();
+      this.isBufferReady = this.isBufferReady
+        ? bank.hasContiguousBlobs(curIdx, 6)
+        : bank.hasReadyBuffer(curIdx, startNeed, startDecode);
+
+      if (this.autoPlayPaused || this.autoPlaySuspended || !this.isBufferReady) return null;
+
+      const baseDuration = this.customDuration || (this.isHero ? 7.2 : (this.isKinetic ? 12.5 : (this.isCinema ? 13.5 : (this.isTrace ? 10.8 : 9.8))));
+      const minSpeed = this.isCinema ? 0.72 : 0.45;
+      let speedFactor = 1;
+      if (rawP > 0.84) {
+        const tDecel = clamp((rawP - 0.84) / (0.16 + peekPx / Math.max(1, this.len)), 0, 1);
+        speedFactor *= Math.max(minSpeed, 1.0 - Math.pow(tDecel, 1.15) * (1.0 - minSpeed));
+      }
+      const autoSpeed = (this.len / Math.max(4, baseDuration)) * speedFactor;
+      return { endY, autoSpeed, state: this };
+    }
+
     update(dt, isScrolling = true) {
       const n = this.count;
       let y = scrollY();
@@ -2410,10 +2497,8 @@
       const wasActive = this.lastRenderedState === "active";
       this.lastRenderedState = "active";
       let prog = 0;
-      let autoSubpixelMoved = false;
 
       if (this.isHybrid) {
-        const baseDuration = this.customDuration || (this.isHero ? 7.2 : (this.isKinetic ? 12.5 : (this.isCinema ? 13.5 : (this.isTrace ? 10.8 : 9.8))));
         const nextTraceTop = (this.isCinema && typeof traceReels !== "undefined" && traceReels.length) ? traceReels[0].top : (this.top + this.len);
         const cinemaPeek = this.isCinema ? Math.max(2, (nextTraceTop - (this.top + this.len)) + 2) : undefined;
         const curIdx = clamp(Math.round(this.cur), 0, n - 1);
@@ -2432,28 +2517,6 @@
           && !(this.isCinema && y >= nextTraceTop);
         const bufPct = isWaitingBuf ? bank.getBufferPercent(curIdx, startNeed) : 100;
         syncBufferBadge(this.bufferBadge, isWaitingBuf, bufPct);
-
-        if (!(this.isCinema && y >= nextTraceTop)) {
-          const hybridY = runHybridScrollEngine({
-            top: this.top,
-            len: this.len,
-            dt,
-            viewportEntry,
-            rawP,
-            baseDuration,
-            peekPx: cinemaPeek,
-            minSpeed: this.isCinema ? 0.72 : 0.45,
-            state: this,
-            hasFrames: this.isBufferReady,
-            isHero: this.isHero,
-          });
-          if (hybridY !== undefined) {
-            if (Math.abs(hybridY - y) > 0.0005) autoSubpixelMoved = true;
-            y = hybridY;
-            rawP = (y - this.top) / this.len;
-            viewportEntry = clamp((y + vh - this.top) / vh, 0, 1);
-          }
-        }
 
         if (this.isHero) {
           if (rawP <= 0.0) prog = 0;
@@ -2524,7 +2587,7 @@
       const morph = (!this.isFullscreen && !this.isKinetic && !this.isCinema) ? smooth(range(p, 0.0, 0.26)) : 0;
       const outro = (!this.isFullscreen && !this.isKinetic && !this.isCinema) ? smooth(range(prog, 0.86, 1.0)) : 0;
 
-      if (wasActive && !this.needsVisualSync && !isScrolling && !autoSubpixelMoved && !curChanged) {
+      if (wasActive && !this.needsVisualSync && !isScrolling && !curChanged) {
         return;
       }
       this.needsVisualSync = false;
@@ -3864,6 +3927,65 @@
       setVisCached(this.portalEl, "hidden");
     }
 
+    getHybridAutoPlaySpec(y, now) {
+      if (!this.isHybrid) return null;
+      const rawP = (y - this.top) / this.len;
+      const viewportEntry = clamp((y + vh - this.top) / vh, 0, 1);
+
+      if (this.prevRawP !== undefined && this.prevRawP >= 1.0 && rawP < 1.0) {
+        this.autoPlaySuspended = true;
+      }
+
+      const isFullyInView = viewportEntry >= 0.94 || rawP >= -0.06;
+      const inActiveZone = isFullyInView && rawP >= 0 && rawP < 1.0 && now > (this.seekingUntil || 0);
+      if (!inActiveZone) {
+        if (rawP < -0.005 || viewportEntry < 0.95) {
+          this.autoPlaySuspended = false;
+        }
+        return null;
+      }
+
+      const curTraceIdx = clamp(Math.round(this.traceFrameCur), 0, this.count - 1);
+      const traceBank = this.traceBank || this.ensureTraceBank();
+      this.traceBufferReady = this.traceBufferReady
+        ? traceBank.hasContiguousBlobs(curTraceIdx, 6)
+        : traceBank.hasReadyBuffer(curTraceIdx, 32, 10);
+
+      const portalBank = this.portalBank || this.ensurePortalBank();
+      const curPortalIdx = clamp(Math.round(this.portalFrameCur), 0, this.portalCount - 1);
+      this.portalBufferReady = this.portalBufferReady
+        ? portalBank.hasContiguousBlobs(curPortalIdx, 6)
+        : portalBank.hasReadyBuffer(curPortalIdx, 24, 12);
+
+      const overlapEndP = this.overlapEndP ?? 0.078;
+      const inCinemaOverlap = rawP < overlapEndP;
+      const inPortalPhase = rawP >= this.bridgeStartP;
+      const readyToAdvance = inCinemaOverlap ? true : (inPortalPhase ? this.portalBufferReady : this.traceBufferReady);
+
+      const userLead = scrollTargetY - y;
+      const userPushingPastEnd = rawP >= 0.965 && userLead > 4;
+      if (userPushingPastEnd || this.autoPlayPaused || this.autoPlaySuspended || !readyToAdvance) return null;
+
+      const videoDuration = (this.count / Math.max(1, this.fps)) / 1.2;
+      const videoSpanP = Math.max(0.05, this.traceMediaEndP - overlapEndP);
+      const videoSpeedScale = (videoSpanP * this.baseDuration) / videoDuration;
+      const enterVideo = smooth(range(rawP, overlapEndP, overlapEndP + 0.035));
+      const portalEndP = this.flightStartP + 0.90 * (this.flightEndP - this.flightStartP);
+      const portalSpanP = Math.max(0.05, portalEndP - this.portalStartP);
+      const portalNaturalDur = (this.portalCount / Math.max(1, this.portalFps || 24)) * 1.06;
+      const targetPortalScale = clamp((portalSpanP * this.baseDuration) / portalNaturalDur, videoSpeedScale, 1.35);
+      const exitVideo = smooth(range(rawP, this.planEndP + 0.004, this.flightStartP));
+      const smoothSpeedScale = (0.54 + (videoSpeedScale - 0.54) * enterVideo) * (1 - exitVideo) + targetPortalScale * exitVideo;
+
+      let speedFactor = smoothSpeedScale;
+      if (rawP > 0.84) {
+        const tDecel = clamp((rawP - 0.84) / 0.16, 0, 1);
+        speedFactor *= Math.max(0.45, 1.0 - Math.pow(tDecel, 1.15) * 0.55);
+      }
+      const autoSpeed = (this.len / Math.max(4, this.baseDuration)) * speedFactor;
+      return { endY: this.top + this.len, autoSpeed, state: this };
+    }
+
     update(dt, isScrolling = true) {
       let y = scrollY();
       let rawP = (y - this.top) / this.len;
@@ -3989,7 +4111,7 @@
       }
       this.prevRawP = rawP;
 
-      // Motor híbrido continuo hasta que #repertorio queda perfectamente en top: 0
+      // Indicador de buffer cuando la secuencia híbrida está en su zona activa
       if (this.isHybrid && viewportEntry > 0 && rawP >= 0 && rawP < 1.0 && performance.now() > (this.seekingUntil || 0)) {
         const curTraceIdx = clamp(Math.round(this.traceFrameCur), 0, this.count - 1);
         const traceBank = this.traceBank || this.ensureTraceBank();
@@ -4015,42 +4137,6 @@
         const isWaitingBuf = !inCinemaOverlap && !readyToAdvance && blobsMissing && !this.autoPlayPaused && !this.autoPlaySuspended && viewportEntry >= 0.94;
         const waitPct = isWaitingBuf ? activeBank.getBufferPercent(activeIdx, activeNeed) : 100;
         syncBufferBadge(this.bufferBadge, isWaitingBuf, waitPct);
-
-        const videoDuration = (this.count / Math.max(1, this.fps)) / 1.2;
-        const videoSpanP = Math.max(0.05, this.traceMediaEndP - overlapEndP);
-        const videoSpeedScale = (videoSpanP * this.baseDuration) / videoDuration;
-        const enterVideo = smooth(range(rawP, overlapEndP, overlapEndP + 0.035));
-        const portalEndP = this.flightStartP + 0.90 * (this.flightEndP - this.flightStartP);
-        const portalSpanP = Math.max(0.05, portalEndP - this.portalStartP);
-        const portalNaturalDur = (this.portalCount / Math.max(1, this.portalFps || 24)) * 1.06;
-        const targetPortalScale = clamp((portalSpanP * this.baseDuration) / portalNaturalDur, videoSpeedScale, 1.35);
-        const exitVideo = smooth(range(rawP, this.planEndP + 0.004, this.flightStartP));
-        const portalSpeedScale = targetPortalScale;
-        const smoothSpeedScale = (0.54 + (videoSpeedScale - 0.54) * enterVideo) * (1 - exitVideo) + portalSpeedScale * exitVideo;
-
-        const lenisLead = (lenis && !isVerticalScroller()) ? ((lenis.targetScroll || 0) - y) : 0;
-        const userPushingPastEnd = rawP >= 0.965 && lenisLead > 4;
-        if (!userPushingPastEnd) {
-          const hybridY = runHybridScrollEngine({
-            top: this.top,
-            len: this.len,
-            dt,
-            viewportEntry,
-            rawP,
-            baseDuration: this.baseDuration,
-            speedScale: smoothSpeedScale,
-            peekPx: 0,
-            minSpeed: 0.45,
-            state: this,
-            hasFrames: readyToAdvance,
-            isHero: false,
-          });
-          if (hybridY !== undefined) {
-            y = hybridY;
-            rawP = (y - this.top) / this.len;
-            viewportEntry = clamp((y + vh - this.top) / vh, 0, 1);
-          }
-        }
       } else {
         syncBufferBadge(this.bufferBadge, false, 100);
       }
@@ -4172,7 +4258,9 @@
       const isDocked = u >= 0.980 || this.portalFade <= 0.65;
       const isSettled = u >= 0.994 && this.portalFade <= 0.05;
       this.setRepertorioReveal(isWake, isColor, isLeadSolid, isDocked, isSettled);
-      this.syncRepertorioProgress(u, y);
+      if (progMoved || isScrolling || this.needsVisualSync) {
+        this.syncRepertorioProgress(u, y);
+      }
 
       const portalActive = bridgeWakeT > 0.10 && !(u >= 0.996 && this.portalFade <= 0.005);
       if (!portalActive) {
@@ -4247,7 +4335,8 @@
 
       const finalCx = this.leadCenterX || (vw * 0.5);
       const finalCy = this.leadRelCenterY || (vh * 0.45);
-      const actualScrollRemain = this.repTop - y;
+      const domY = reduce ? y : actualDomScrollY;
+      const actualScrollRemain = this.repTop - domY;
       const cardScreenCy = finalCy + actualScrollRemain;
 
       const curCx = cubicBez(
@@ -4367,7 +4456,8 @@
     const openCurtains = () => {
       body.classList.add("is-ready");
       body.classList.remove("is-loading");
-      if (lenis) lenis.start();
+      scrollEnabled = true;
+      syncScrollFromDom(readDomScrollY());
       measureAll();
       AssetScheduler.schedulePump();
       if (typeof scheduleHeroCue === "function") scheduleHeroCue(1350);
@@ -4430,7 +4520,7 @@
     function startBackgroundCascade() {
       if (NET_PROFILE.isSaveData || !backgroundItems.length) return;
       let bgIdx = 0;
-      const bgWorkers = Math.min(2, backgroundItems.length);
+      const bgWorkers = 1;
       async function runBgWorker() {
         while (bgIdx < backgroundItems.length) {
           const i = bgIdx++;
@@ -4853,7 +4943,10 @@
     vmodal.classList.add("is-open");
     vmodal.setAttribute("aria-hidden", "false");
     body.classList.add("modal-open");
-    if (lenis) lenis.stop();
+    scrollEnabled = false;
+    progAnim.active = false;
+    touchInertiaActive = false;
+    touchVel = 0;
     attachYouTubeQualityController();
   }
 
@@ -4864,7 +4957,8 @@
     ytPlayer = null;
     vmodalFrame.src = "";
     body.classList.remove("modal-open");
-    if (lenis) lenis.start();
+    scrollEnabled = true;
+    syncScrollFromDom(readDomScrollY());
   }
 
   $$("[data-video-trigger]").forEach((btn) => {
@@ -4913,7 +5007,7 @@
   let footDocTop = 0, footHeight = 0;
 
   function measureEditorial() {
-    const scroll = scrollY();
+    const scroll = readDomScrollY();
     lightSections.forEach((item) => {
       item.docTop = item.el.getBoundingClientRect().top + scroll;
       item.height = item.el.offsetHeight;
@@ -4952,13 +5046,21 @@
   }
 
   let needsEditorialSync = true;
+  let wasVerticalScroller = isVerticalScroller();
   function measureAll() {
+    const prevY = scrollCurrentY;
     vw = innerWidth;
     vh = innerHeight;
     root.style.setProperty("--vh", `${vh}px`);
+    const nowVertical = isVerticalScroller();
     measureEditorial();
     measureSeqs();
     refreshMaxScroll();
+    if (nowVertical !== wasVerticalScroller) {
+      wasVerticalScroller = nowVertical;
+      syncScrollFromDom(clamp(prevY, 0, cachedMaxScroll));
+      writeDomScrollY(scrollCurrentY);
+    }
     needsEditorialSync = true;
     if (typeof wakeLoop === "function") wakeLoop();
   }
@@ -4979,7 +5081,6 @@
     lastActivityAt = performance.now();
     if (!rafId && !document.hidden) {
       last = lastActivityAt;
-      if (lenis) lenis.time = lastActivityAt;
       rafId = requestAnimationFrame(loop);
     }
   }
@@ -4998,12 +5099,7 @@
   if (document.fonts) document.fonts.ready.then(measureAll);
   measureAll();
 
-  addEventListener("scroll", wakeLoop, { passive: true });
-  if (scrollContainer) scrollContainer.addEventListener("scroll", wakeLoop, { passive: true });
-  addEventListener("wheel", wakeLoop, { passive: true });
   addEventListener("pointerdown", wakeLoop, { passive: true });
-  addEventListener("touchstart", wakeLoop, { passive: true });
-  addEventListener("touchmove", wakeLoop, { passive: true });
   addEventListener("keydown", wakeLoop, { passive: true });
   if (finePointer) addEventListener("mousemove", wakeLoop, { passive: true });
 
@@ -5013,33 +5109,108 @@
     hybridFrameId++;
     const dt = Math.min(0.1, Math.max(0.001, (now - last) / 1000));
     last = now;
-    if ((touchGestureLocked || touchInertiaActive) && !reduce) {
-      if (touchInertiaActive) {
-        touchTargetY = clamp(touchTargetY + touchVel * dt, 0, cachedMaxScroll);
-        touchVel *= Math.exp(-touchInertiaFriction * dt);
-        if (touchTargetY <= 0 || touchTargetY >= cachedMaxScroll) touchVel = 0;
-        if (Math.abs(touchVel) < 12) touchVel = 0;
-      }
-      const followK = touchGestureLocked ? (1 - Math.exp(-38 * dt)) : (1 - Math.exp(-22 * dt));
-      touchCurrentY += (touchTargetY - touchCurrentY) * followK;
-      if (Math.abs(touchTargetY - touchCurrentY) < 0.25 && touchVel === 0) {
-        touchCurrentY = touchTargetY;
-        if (!touchGestureLocked) touchInertiaActive = false;
-      }
-      touchCurrentY = applyNativeScrollY(touchCurrentY);
-    } else if (lenis && !isVerticalScroller()) {
-      if (now >= navigatingUntil && !isUserTouching && !isScrollbarDragging) {
-        const lead = (lenis.targetScroll || 0) - (lenis.animatedScroll || 0);
-        const maxLead = Math.max(460, vh * 0.76);
-        if (Math.abs(lead) > maxLead) {
-          lenis.targetScroll = (lenis.animatedScroll || 0) + Math.sign(lead) * maxLead;
+
+    let hybridMoved = false;
+    if (!reduce && scrollEnabled) {
+      const dtSec = Math.min(dt, 0.04);
+
+      if (progAnim.active) {
+        const t = clamp((now - progAnim.startTime) / progAnim.durationMs, 0, 1);
+        const eased = smootherstep(t);
+        scrollCurrentY = progAnim.fromY + (progAnim.toY - progAnim.fromY) * eased;
+        scrollTargetY = scrollCurrentY;
+        scrollFilteredTargetY = scrollCurrentY;
+        if (t >= 1) {
+          scrollCurrentY = progAnim.toY;
+          progAnim.active = false;
         }
+        writeDomScrollY(scrollCurrentY);
+      } else if (touchGestureLocked) {
+        // Seguimiento 1:1 directo al dedo sin retardo ni elasticidad
+        scrollCurrentY = scrollTargetY;
+        scrollFilteredTargetY = scrollCurrentY;
+        writeDomScrollY(scrollCurrentY);
+      } else {
+        const hybridSpec = (!isUserTouching && !isScrollbarDragging && now >= navigatingUntil)
+          ? getActiveHybridSpec(scrollCurrentY, now)
+          : null;
+
+        if (touchInertiaActive) {
+          const f = touchInertiaFriction;
+          const decay = Math.exp(-f * dt);
+          if (hybridSpec && touchVel > 0 && touchVel <= hybridSpec.autoSpeed) {
+            // Relevo continuo sin escalón hacia la velocidad de auto-reproducción
+            touchInertiaActive = false;
+            touchVel = 0;
+          } else {
+            const step = touchVel * ((1 - decay) / f);
+            scrollCurrentY = clamp(scrollCurrentY + step, 0, cachedMaxScroll);
+            scrollTargetY = scrollCurrentY;
+            scrollFilteredTargetY = scrollCurrentY;
+            touchVel *= decay;
+            if (scrollCurrentY <= 0 || scrollCurrentY >= cachedMaxScroll || Math.abs(touchVel) < 4) {
+              touchVel = 0;
+              touchInertiaActive = false;
+            }
+          }
+        }
+
+        if (!touchInertiaActive) {
+          const isTrackpad = scrollInputKind === "trackpad";
+          const filterRate = isTrackpad ? 48 : 32;
+          const followRate = isTrackpad ? 20 : 9.5;
+          const kFilter = 1 - Math.exp(-filterRate * dt);
+          const kFollow = 1 - Math.exp(-followRate * dt);
+
+          if (hybridSpec && !isUserTouching && !isScrollbarDragging) {
+            hybridOwnerFrame = hybridFrameId;
+            const autoDy = hybridSpec.autoSpeed * dtSec;
+            const hasUserLead = scrollTargetY > scrollCurrentY + 0.5;
+            const hasReverseLead = scrollTargetY < scrollCurrentY - 1.5;
+
+            if (!hasReverseLead) {
+              if (!hasUserLead) {
+                const nextAuto = Math.min(hybridSpec.endY, scrollCurrentY + autoDy);
+                if (nextAuto > scrollCurrentY + 0.0005) hybridMoved = true;
+                scrollCurrentY = nextAuto;
+                scrollTargetY = Math.max(scrollTargetY, scrollCurrentY);
+                scrollFilteredTargetY = Math.max(scrollFilteredTargetY, scrollCurrentY);
+              } else {
+                if (scrollTargetY < hybridSpec.endY) {
+                  const shift = Math.min(autoDy, hybridSpec.endY - scrollTargetY);
+                  scrollTargetY += shift;
+                  scrollFilteredTargetY += shift;
+                }
+                scrollFilteredTargetY += (scrollTargetY - scrollFilteredTargetY) * kFilter;
+                scrollCurrentY += (scrollFilteredTargetY - scrollCurrentY) * kFollow;
+                const nextFloor = Math.min(hybridSpec.endY, scrollCurrentY + autoDy * 0.25);
+                if (nextFloor > scrollCurrentY) scrollCurrentY = nextFloor;
+                hybridMoved = true;
+              }
+            } else {
+              scrollFilteredTargetY += (scrollTargetY - scrollFilteredTargetY) * kFilter;
+              scrollCurrentY += (scrollFilteredTargetY - scrollCurrentY) * kFollow;
+            }
+          } else {
+            if (Math.abs(scrollTargetY - scrollFilteredTargetY) > 0.015) {
+              scrollFilteredTargetY += (scrollTargetY - scrollFilteredTargetY) * kFilter;
+            } else {
+              scrollFilteredTargetY = scrollTargetY;
+            }
+            if (Math.abs(scrollFilteredTargetY - scrollCurrentY) > 0.015) {
+              scrollCurrentY += (scrollFilteredTargetY - scrollCurrentY) * kFollow;
+            } else {
+              scrollCurrentY = scrollFilteredTargetY;
+            }
+          }
+        }
+        writeDomScrollY(scrollCurrentY);
       }
-      lenis.raf(now);
     }
+
     const y = scrollY();
     const dy = y - lastY;
-    const isScrolling = Math.abs(dy) > 0.05;
+    const isScrolling = Math.abs(dy) > 0.005;
 
     if (Math.abs(y - lastPumpY) > 120 || (isScrolling && now - lastPumpT > 250)) {
       lastPumpY = y;
@@ -5237,12 +5408,19 @@
       }
     }
 
-    const hasMotion = isScrolling
-      || cursorMoving
-      || hybridOwnerFrame === hybridFrameId
+    const scrollMoving = !reduce && scrollEnabled && (
+      progAnim.active
       || touchGestureLocked
       || touchInertiaActive
-      || (lenis && (lenis.isScrolling || Math.abs((lenis.targetScroll || 0) - y) > 0.5))
+      || Math.abs(scrollTargetY - scrollCurrentY) > 0.02
+      || Math.abs(scrollFilteredTargetY - scrollCurrentY) > 0.02
+    );
+
+    const hasMotion = isScrolling
+      || cursorMoving
+      || hybridMoved
+      || hybridOwnerFrame === hybridFrameId
+      || scrollMoving
       || seqStillAnimating
       || now < navigatingUntil;
 
